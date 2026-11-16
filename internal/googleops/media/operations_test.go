@@ -669,3 +669,107 @@ func TestDriveUpdateMultipart(t *testing.T) {
 		t.Fatalf("options: %#v", provider.options)
 	}
 }
+
+// fleet#1106: Drive writes accept up to 5 MiB decoded; reads keep the 2 MiB cap.
+func TestDriveWriteDecodedCap(t *testing.T) {
+	const writeCap = 5 << 20
+
+	for _, tc := range []struct {
+		name     string
+		op       int
+		fileID   string
+		encoding string
+		size     int
+		wantErr  mcpcontract.ErrorCategory
+	}{
+		{name: "create base64 at cap", op: 3, encoding: "base64", size: writeCap},
+		{name: "create utf8 at cap", op: 3, encoding: "utf8", size: writeCap},
+		{name: "update base64 at cap", op: 4, fileID: "file-1", encoding: "base64", size: writeCap},
+		{name: "update utf8 at cap", op: 4, fileID: "file-1", encoding: "utf8", size: writeCap},
+		{name: "create base64 over cap", op: 3, encoding: "base64", size: writeCap + 1, wantErr: mcpcontract.BudgetExhausted},
+		{name: "create utf8 over cap", op: 3, encoding: "utf8", size: writeCap + 1, wantErr: mcpcontract.BudgetExhausted},
+		{name: "update base64 over cap", op: 4, fileID: "file-1", encoding: "base64", size: writeCap + 1, wantErr: mcpcontract.BudgetExhausted},
+		{name: "update utf8 over cap", op: 4, fileID: "file-1", encoding: "utf8", size: writeCap + 1, wantErr: mcpcontract.BudgetExhausted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var uploaded int
+
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				raw, _ := io.ReadAll(r.Body)
+				uploaded = len(raw)
+				_, _ = w.Write([]byte(`{"id":"file-1","name":"big.bin","mimeType":"application/octet-stream","size":"1"}`))
+			}))
+			defer server.Close()
+
+			provider := &recordingProvider{client: &http.Client{Transport: &rewriteTransport{url: server.URL}}}
+
+			content := strings.Repeat("a", tc.size)
+
+			data := content
+			if tc.encoding == "base64" {
+				data = base64.StdEncoding.EncodeToString([]byte(content))
+			}
+
+			args := map[string]any{"account_id": "acct", "name": "big.bin", "encoding": tc.encoding, "data": data}
+			if tc.fileID != "" {
+				args["file_id"] = tc.fileID
+			}
+
+			input, err := json.Marshal(args)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			call, err := Operations(provider)[tc.op].Decode(input)
+			if tc.wantErr != "" {
+				var safe *mcpcontract.Error
+				if !errors.As(err, &safe) || safe.Category != tc.wantErr {
+					t.Fatalf("decode error = %v, want %s", err, tc.wantErr)
+				}
+
+				if len(provider.options) != 0 {
+					t.Fatalf("over-cap write reached the provider %d times", len(provider.options))
+				}
+
+				return
+			}
+
+			if err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+
+			if _, err = call.Run(t.Context(), testIdentity("acct")); err != nil {
+				t.Fatalf("run: %v", err)
+			}
+
+			if len(provider.options) != 1 || uploaded <= tc.size {
+				t.Fatalf("provider calls %d, uploaded %d bytes for %d decoded", len(provider.options), uploaded, tc.size)
+			}
+		})
+	}
+}
+
+func TestReadMaxBytesStaysAtTwoMiB(t *testing.T) {
+	ops := Operations(nil)
+
+	for _, tc := range []struct {
+		op   int
+		args string
+	}{
+		{op: 0, args: `{"account_id":"acct","message_id":"m1","attachment_id":"a1","delivery":"inline","max_bytes":2097153}`},
+		{op: 1, args: `{"account_id":"acct","file_id":"f1","delivery":"inline","max_bytes":2097153}`},
+		{op: 2, args: `{"account_id":"acct","file_id":"f1","mime_type":"text/plain","delivery":"inline","max_bytes":2097153}`},
+	} {
+		_, err := ops[tc.op].Decode(json.RawMessage(tc.args))
+
+		var safe *mcpcontract.Error
+		if !errors.As(err, &safe) || safe.Category != mcpcontract.InvalidInput {
+			t.Fatalf("%s accepted max_bytes 2097153: %v", ops[tc.op].Definition.Name, err)
+		}
+
+		atCap := strings.Replace(tc.args, "2097153", "2097152", 1)
+		if _, err = ops[tc.op].Decode(json.RawMessage(atCap)); err != nil {
+			t.Fatalf("%s rejected max_bytes 2097152: %v", ops[tc.op].Definition.Name, err)
+		}
+	}
+}

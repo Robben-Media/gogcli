@@ -22,7 +22,7 @@ Current capabilities of the native Google MCP server (`gog-mcp`). This section d
 ### Media
 
 - Bounded Gmail attachment reads and Drive download/export operations returning temporary account-bound artifact references (`gog://media/{id}`) that expire after 15 minutes, with optional inline delivery capped at 1 MiB default / 2 MiB maximum.
-- Bounded Drive content writes (`drive_create_file`, `drive_update_file`) including optimistic `expected_version` replacement.
+- Bounded Drive content writes (`drive_create_file`, `drive_update_file`) including optimistic `expected_version` replacement. Inline payloads are capped at 5 MiB decoded (raised from 2 MiB); a larger payload returns `budget_exhausted` before any Google call, and a request body over the 8 MiB body bound is still refused with HTTP 413.
 
 ### Accounts and safety
 

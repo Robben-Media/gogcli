@@ -22,7 +22,7 @@ The extended catalog is breadth, not a parity promise: coverage follows the pinn
 - **Grants, not prompts.** Access is a startup snapshot of allow-listed operations plus account/client/action grants (and optional config policies). stdio reloads grants and policies on SIGHUP; HTTP mode treats its caller file as immutable until restart.
 - **Non-replayable writes.** Write operations report `outcome_unknown` after ambiguous failures; callers must reconcile before repeating. Never blindly retry a write.
 - **App-owned OAuth only.** Accounts are authorized through the app-owned OAuth client via the browser-based account connect page. Service account keys are not supported.
-- **Bounded calls.** Each tool request carries a Google API attempt budget (1–256, default 32, including retries), a per-tool deadline (default 30s), a server-wide concurrency limit (default 32), and an 8 MiB body bound. Inline media delivery is capped (1 MiB default, 2 MiB maximum); larger transfers stay out of scope.
+- **Bounded calls.** Each tool request carries a Google API attempt budget (1–256, default 32, including retries), a per-tool deadline (default 30s), a server-wide concurrency limit (default 32), and an 8 MiB body bound. Inline media delivery is capped (1 MiB default, 2 MiB maximum). Inline Drive writes (`drive_create_file`, `drive_update_file`) accept up to 5 MiB decoded; larger transfers stay out of scope.
 
 ## Build
 

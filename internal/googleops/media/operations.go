@@ -11,8 +11,12 @@ import (
 )
 
 const (
-	defaultMaxBytes      = 1 << 20
-	maxDecodedBytes      = 2 << 20
+	defaultMaxBytes = 1 << 20
+	maxDecodedBytes = 2 << 20
+	// maxWriteDecodedBytes bounds drive_create_file and drive_update_file payloads.
+	// Its base64 (6,990,508 bytes) fits the 8 MiB HTTP body cap with room for the
+	// JSON-RPC envelope. Reads and response bounds keep maxDecodedBytes.
+	maxWriteDecodedBytes = 5 << 20
 	maxIDBytes           = 2048
 	maxNameBytes         = 1024
 	maxArtifactNameBytes = 512
@@ -81,7 +85,7 @@ type CreateInput struct {
 	ParentID    string `json:"parent_id,omitempty" jsonschema:"Optional parent folder ID"`
 	Description string `json:"description,omitempty" jsonschema:"Optional file description"`
 	Encoding    string `json:"encoding,omitempty" jsonschema:"Payload encoding: utf8 or base64; default utf8"`
-	Data        string `json:"data" jsonschema:"File bytes encoded per encoding; required"`
+	Data        string `json:"data" jsonschema:"File bytes encoded per encoding; required; maximum 5242880 decoded bytes"`
 }
 
 type UpdateInput struct {
@@ -92,7 +96,7 @@ type UpdateInput struct {
 	MimeType        string `json:"mime_type,omitempty" jsonschema:"Optional new content MIME type"`
 	Description     string `json:"description,omitempty" jsonschema:"Optional file description"`
 	Encoding        string `json:"encoding,omitempty" jsonschema:"Payload encoding: utf8 or base64; default utf8"`
-	Data            string `json:"data" jsonschema:"Replacement bytes encoded per encoding; required"`
+	Data            string `json:"data" jsonschema:"Replacement bytes encoded per encoding; required; maximum 5242880 decoded bytes"`
 }
 
 type DriveWriteData struct {
@@ -192,7 +196,7 @@ func (s *service) validateCreate(in CreateInput) error {
 		}
 	}
 
-	if _, err := decodePayload(in.Encoding, in.Data); err != nil {
+	if _, err := decodeWritePayload(in.Encoding, in.Data); err != nil {
 		return err
 	}
 
@@ -218,7 +222,7 @@ func (s *service) validateUpdate(in UpdateInput) error {
 		return err
 	}
 
-	if _, err := decodePayload(in.Encoding, in.Data); err != nil {
+	if _, err := decodeWritePayload(in.Encoding, in.Data); err != nil {
 		return err
 	}
 
@@ -363,7 +367,7 @@ func artifactName(name string) string {
 	return name
 }
 
-func decodePayload(encoding, data string) ([]byte, error) {
+func decodeWritePayload(encoding, data string) ([]byte, error) {
 	switch strings.ToLower(strings.TrimSpace(encoding)) {
 	case "", encodingUTF8:
 		if !utf8.ValidString(data) {
@@ -375,7 +379,7 @@ func decodePayload(encoding, data string) ([]byte, error) {
 			return nil, invalid("data is required")
 		}
 
-		if len(raw) > maxDecodedBytes {
+		if len(raw) > maxWriteDecodedBytes {
 			return nil, oversize()
 		}
 
@@ -390,7 +394,7 @@ func decodePayload(encoding, data string) ([]byte, error) {
 			return nil, invalid("data is required")
 		}
 
-		if len(raw) > maxDecodedBytes {
+		if len(raw) > maxWriteDecodedBytes {
 			return nil, oversize()
 		}
 

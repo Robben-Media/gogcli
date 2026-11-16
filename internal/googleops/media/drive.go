@@ -122,7 +122,7 @@ func (s *service) createFile(ctx context.Context, id mcpcontract.Identity, in Cr
 		return mcpcontract.Result[DriveWriteData]{}, err
 	}
 
-	raw, err := decodePayload(in.Encoding, in.Data)
+	raw, err := decodeWritePayload(in.Encoding, in.Data)
 	if err != nil {
 		return mcpcontract.Result[DriveWriteData]{}, err
 	}
@@ -180,7 +180,7 @@ func (s *service) updateFile(ctx context.Context, id mcpcontract.Identity, in Up
 		return mcpcontract.Result[DriveWriteData]{}, err
 	}
 
-	raw, err := decodePayload(in.Encoding, in.Data)
+	raw, err := decodeWritePayload(in.Encoding, in.Data)
 	if err != nil {
 		return mcpcontract.Result[DriveWriteData]{}, err
 	}

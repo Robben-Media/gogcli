@@ -91,7 +91,7 @@ All curated operations are `SafeRead` (retryable) and bounded. Grants may refere
 ## Media operations (API catalog opt-in)
 
 - `gmail_get_attachment`, `drive_download_file`, `drive_export_file` are read-only. Default delivery is a temporary account-bound artifact reference; explicit `delivery=inline` returns base64 bytes capped at 1 MiB by default and 2 MiB hard maximum.
-- `drive_create_file` and `drive_update_file` upload bounded caller-supplied bytes; both are writes. `drive_update_file` supports `expected_version` for an atomic If-Match content replacement.
+- `drive_create_file` and `drive_update_file` upload bounded caller-supplied bytes, at most 5 MiB decoded; both are writes. A larger payload returns `budget_exhausted` before any Google call; a request body over the 8 MiB body bound is refused with HTTP 413 before decoding. `drive_update_file` supports `expected_version` for an atomic If-Match content replacement.
 - Artifacts are served through the `gog://media/{id}` resource template with fresh per-read authorization. References expire after 15 minutes, are never enumerated, belong to the owner/account/operation rather than a bearer, and never expose local paths.
 
 ## Authoring and mail workflows (API catalog opt-in)
