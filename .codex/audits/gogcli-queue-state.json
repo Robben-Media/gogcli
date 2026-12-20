@@ -1,0 +1,192 @@
+{
+  "schema_version": 1,
+  "project": "gogcli",
+  "repository": "Robben-Media/gogcli",
+  "audit_date": "2026-07-04",
+  "branch": "main",
+  "auditBaseline": "37e10425a687f27ff641998c9575d1e0cc2f8885",
+  "auditPr": null,
+  "queue": [
+    {
+      "rank": 1,
+      "id": "Q1",
+      "title": "Enforce --plain TSV contract for Analytics Admin mutation commands",
+      "state": "skipped",
+      "pr": "https://github.com/Robben-Media/gogcli/pull/33",
+      "functionalValue": "Six Analytics Admin mutation commands (data-stream create/delete/patch, MP-secret create/delete/patch) emit human prose to stdout under --plain, violating the parseable TSV output contract. Automation pipelines and agents that pass --plain expecting stable tab-separated values will misparse or break on these outputs. focusedSignals confirm six `if outfmt.IsPlain(ctx)` branches at lines 91, 143, 302, 360, 406, and 556 of analytics_admin_streams.go, and test variants named *_Plain exist but do not enforce the TSV contract.",
+      "filesModules": [
+        "internal/cmd/analytics_admin_streams.go",
+        "internal/cmd/analytics_admin_streams_test.go"
+      ],
+      "risk": "low",
+      "verificationContract": "Run `go test ./internal/cmd/ -run AnalyticsAdmin` to verify each mutation command emits valid TSV (stable column order, tab-separated) under --plain. Confirm no human prose leaks to stdout. Run full project gate: `make ci`.",
+      "duplicateWorkSearchTerms": [
+        "Analytics Admin",
+        "--plain",
+        "TSV",
+        "mutation output",
+        "IsPlain"
+      ],
+      "skipReason": "Already landed by merged PR #33 before this execute pass; worker verified commit af47064 is an ancestor of audit baseline 37e10425a687f27ff641998c9575d1e0cc2f8885 and current plain-output tests pass.",
+      "verifiedAt": "2026-07-08T18:15:54.730Z"
+    },
+    {
+      "rank": 2,
+      "id": "Q2",
+      "title": "Add missing --page flag to BigQuery list commands",
+      "state": "skipped",
+      "pr": null,
+      "functionalValue": "BigQuery list commands (datasets, tables, jobs) call printNextPageHint which suggests `--page <token>` but the command structs expose no such flag. Users who copy-paste the pagination hint get a flag-not-recognized error, breaking the scripting and automation workflow. focusedSignals confirm bigquery_test.go references nextPageToken at multiple lines and the test at line 160 explicitly checks that the first page omits PageToken, confirming pagination is expected but the inbound flag is missing.",
+      "filesModules": [
+        "internal/cmd/bigquery.go",
+        "internal/cmd/bigquery_test.go"
+      ],
+      "risk": "low",
+      "verificationContract": "Run `go test ./internal/cmd/ -run BigQuery` to verify the --page flag appears in command help and is correctly wired to the API call's PageToken method. Add a test that fetches a second page using the printed token. Run `make ci`.",
+      "duplicateWorkSearchTerms": [
+        "BigQuery",
+        "pagination",
+        "page-token",
+        "printNextPageHint",
+        "--page"
+      ],
+      "skipReason": "Already landed by merged PR #32 (commit c432d7405e952ac0ca1f028b32423811a72172f9, merged 2026-06-15) before this execute pass. Verified c432d74 is an ancestor of audit baseline 37e10425a687f27ff641998c9575d1e0cc2f8885 and of current HEAD af47064. Current source already exposes `Page string name:\"page\"` on BigqueryDatasetsCmd (line 114), BigqueryTablesCmd (line 174), and BigqueryJobsCmd (line 294) of internal/cmd/bigquery.go, each wired to call.PageToken(page). Existing tests already fetch a second page via `--page page2` for datasets (bigquery_test.go:58), tables (:132), and jobs (:381) plus TestExecute_BigqueryListCommands_FirstPageOmitsPageToken (:160); all BigQuery tests pass. No source changes made. The queue functionalValue claim that structs expose no such flag was based on a stale checkout.",
+      "verifiedAt": "2026-07-08T19:05:00.000Z"
+    },
+    {
+      "rank": 3,
+      "id": "Q3",
+      "title": "Align Analytics Admin pagination hint with exposed --page-token flag",
+      "state": "skipped",
+      "pr": "https://github.com/Robben-Media/gogcli/pull/34",
+      "functionalValue": "printNextPageHint (output_helpers.go) hardcodes `--page` in its suggestion text, but Analytics Admin list commands expose `--page-token` (analytics_admin_streams.go defines `PageToken string` with `name:\"page-token\"`). Users who copy-paste the hint encounter a flag-not-recognized error. The preferred fix is to align the Analytics Admin commands to use `--page` (matching all other 20+ list commands), or alternatively make printNextPageHint accept a flag-name parameter. Either approach unblocks the copy-paste pagination workflow.",
+      "filesModules": [
+        "internal/cmd/analytics_admin_streams.go",
+        "internal/cmd/output_helpers.go",
+        "internal/cmd/analytics_admin_streams_test.go"
+      ],
+      "risk": "low",
+      "verificationContract": "Run `go test ./internal/cmd/ -run AnalyticsAdmin` and confirm the pagination hint printed to stderr matches the flag name the command struct actually exposes. If changing the flag name, update test expectations. Run `make ci`.",
+      "duplicateWorkSearchTerms": [
+        "Analytics Admin",
+        "pagination",
+        "page-token",
+        "printNextPageHint",
+        "--page"
+      ],
+      "skipReason": "Already landed by merged PR #34 (squash commit 37e10425a687f27ff641998c9575d1e0cc2f8885, merged 2026-06-18) using the alternative approach from the functionalValue: printNextPageHint now delegates to a flag-aware printNextPageHintWithFlag(u, flagName, token) helper, and both Analytics Admin list commands (analytics_admin_streams.go:257 AADataStreamsList and :510 AAMpSecretsList) call printNextPageHintWithFlag(u, \"--page-token\", resp.NextPageToken). Critically, the audit baseline 37e10425a687f27ff641998c9575d1e0cc2f8885 IS the PR #34 merge commit, so the fix was already present when the audit ran and the queue produced a stale duplicate item. Verification (read-only git worktree at baseline 37e10425): go test ./internal/cmd/ -run 'AnalyticsAdmin|NextPageHintUsesPageToken' PASS (incl. TestExecute_AADataStreamsList_NextPageHintUsesPageToken and TestExecute_AAMpSecretsList_NextPageHintUsesPageToken asserting stderr == '# Next page: --page-token npt' and absence of stale '--page npt'), and full `make ci` PASS. No source changes made; local branch was simply behind origin/main.",
+      "verifiedAt": "2026-07-08T20:10:00.000Z"
+    },
+    {
+      "rank": 4,
+      "id": "Q4",
+      "title": "Correct shared --out flag help description for download/export commands",
+      "state": "pr_open",
+      "pr": "https://github.com/Robben-Media/gogcli/pull/37",
+      "functionalValue": "The shared OutputPathFlag (flags_output.go) is embedded by sheets, docs, slides, gmail attachments, and chat media commands. Its help text claims the default path is the gogcli config directory, but these commands actually derive their own default filenames (e.g., spreadsheet title, attachment filename). The misleading help text causes confusion about where downloaded/exported files are saved.",
+      "filesModules": [
+        "internal/cmd/flags_output.go",
+        "internal/cmd/flags_output_test.go"
+      ],
+      "risk": "low",
+      "verificationContract": "Run `make fmt-check lint test`. Verify the help text accurately describes the default behavior for each command that embeds OutputPathFlag (sheets, docs, slides, gmail attachments, chat media).",
+      "duplicateWorkSearchTerms": [
+        "--out flag",
+        "OutputPathFlag",
+        "default config dir",
+        "download helpers",
+        "flags_output"
+      ],
+      "resultNote": "Executed on branch fix/cli-out-flag-help-text from origin/main (synced past audit baseline; baseline 37e10425 is an ancestor of HEAD). Not already landed: flags_output.go still read `Output file path (default: gogcli config dir)` on origin/main and open draft PR #36 (formatting-only, author admits test failure) does not touch flags_output files. Confirmed the claim is accurate: each embedder derives its own default filename — sheets/docs/slides/drive -> <config>/drive-downloads/<id>_<name> (resolveDriveDownloadDestPath), gmail attachment -> <config>/gmail-attachments/<msgId>_<shortId>_<filename> (EnsureGmailAttachmentsDir), chat media -> current dir from resource name. Existing comment in gmail_thread.go already flagged the misleading text. Fix: updated OutputPathFlag help to 'Output file path (default: derived filename in the command's download directory)' + doc comment, and added TestOutputPathFlag_HelpDescribesDerivedDefault (asserts help no longer says 'gogcli config dir' and mentions a derived filename via Kong model). CHANGELOG entry added under Unreleased > Fixed (#37).",
+      "verifiedAt": "2026-07-08T21:35:00.000Z"
+    },
+    {
+      "rank": 5,
+      "id": "Q5",
+      "title": "Clarify README --verbose description to match actual slog-level behavior",
+      "state": "ready_to_execute",
+      "pr": null,
+      "functionalValue": "The README (line 1254) describes `--verbose` as enabling verbose logging and the quick-start example (line 1239) uses `gog --verbose gmail search`. Users may expect full API request/response logging, but root.go only adjusts the slog level to debug. While transport.go does emit debug-level retry messages ('rate limited, retrying', 'server error, retrying'), full HTTP traffic capture is not enabled. Clarifying the scope prevents false expectations and improves onboarding trust.",
+      "filesModules": [
+        "README.md",
+        "internal/cmd/root.go"
+      ],
+      "risk": "low",
+      "verificationContract": "Inspect the --verbose flag definition in root.go to confirm it only adjusts slog level. Update README to accurately describe what --verbose enables (debug-level slog output including retry/circuit-breaker messages, not full HTTP request/response bodies). Run `make fmt-check lint test`.",
+      "duplicateWorkSearchTerms": [
+        "README",
+        "verbose",
+        "slog",
+        "debug logging",
+        "--verbose"
+      ]
+    },
+    {
+      "rank": 6,
+      "id": "Q6",
+      "title": "Sweep and normalize all printNextPageHint callers for flag-name consistency",
+      "state": "blocked",
+      "pr": null,
+      "functionalValue": "printNextPageHint hardcodes --page in its suggestion text. At least one command group (Analytics Admin) exposes --page-token instead. A comprehensive sweep of all 20+ callers (youtube.go has 6 calls, plus chat_members.go, drive_permissions.go, gmail_messages.go, calendar_settings.go, analytics.go, and others) would ensure every pagination hint matches its command's actual flag name. Consider refactoring printNextPageHint to accept a flag-name parameter rather than hardcoding. Evidence missing: each command's flag definition (Page vs PageToken vs other) must be individually inspected to document all mismatches before a systematic fix can be scoped.",
+      "filesModules": [
+        "internal/cmd/output_helpers.go"
+      ],
+      "risk": "low",
+      "verificationContract": "Enumerate every printNextPageHint caller. For each, inspect the command struct's pagination flag. Document all mismatches. Then either refactor printNextPageHint to accept the flag name or normalize all commands to use --page. Run `make ci` after changes.",
+      "duplicateWorkSearchTerms": [
+        "pagination",
+        "hint",
+        "page-token",
+        "consistency sweep",
+        "printNextPageHint"
+      ]
+    },
+    {
+      "rank": 7,
+      "id": "Q7",
+      "title": "Decouple config/keyring diagnostics from --help output for determinism",
+      "state": "blocked",
+      "pr": null,
+      "functionalValue": "The --help output embeds local config and keyring diagnostics (help_printer.go, root.go), making it non-deterministic across environments. Wrapper applications and scripts that parse --help output cannot rely on stable text. Moving diagnostics to a dedicated subcommand (e.g., `config doctor` or `auth status`) would make --help deterministic. Evidence missing: Removing diagnostics from --help may violate an intentional UX decision where users expect to see environment state alongside command listings. Requires human sign-off on the new UX flow before implementation.",
+      "filesModules": [
+        "internal/cmd/help_printer.go",
+        "internal/cmd/root.go"
+      ],
+      "risk": "medium",
+      "verificationContract": "Requires design review confirming config diagnostics should move out of --help. After sign-off: verify --help output is identical across environments; verify diagnostics are accessible via the new location; run `make ci`.",
+      "duplicateWorkSearchTerms": [
+        "help rendering",
+        "config diagnostics",
+        "deterministic output",
+        "help_printer"
+      ]
+    },
+    {
+      "rank": 8,
+      "id": "Q8",
+      "title": "Promote retry-exhaustion to typed error for programmatic detection",
+      "state": "blocked",
+      "pr": null,
+      "functionalValue": "The retry transport (transport.go) retries on 429 and 5xx errors with a circuit breaker, but when all retries are exhausted the error is not promoted to a typed error that consumers can programmatically detect. Existing RateLimitError and CircuitBreakerError types demonstrate the pattern, but retry-exhaustion after max attempts falls through as a generic HTTP error. Standardizing this allows automation and agents to distinguish transient failures from permanent ones. Evidence missing: the change affects every Google API client using NewRetryTransport. Must remain backward-compatible with existing error-checking patterns (errors.Is, errors.As). Needs a design decision on whether to wrap or replace the underlying HTTP error.",
+      "filesModules": [
+        "internal/googleapi/transport.go",
+        "internal/googleapi/errors.go",
+        "internal/googleapi/client.go",
+        "internal/cmd/client_helpers.go"
+      ],
+      "risk": "medium",
+      "verificationContract": "Requires API client design review for backward compatibility. After sign-off: add typed error type, update transport.go retry loop, add unit tests for retry-exhaustion detection via errors.As, run `make ci`.",
+      "duplicateWorkSearchTerms": [
+        "retry exhaustion",
+        "typed error",
+        "RateLimitError",
+        "CircuitBreakerError",
+        "RetryTransport"
+      ]
+    }
+  ],
+  "currentItem": null,
+  "openPr": "https://github.com/Robben-Media/gogcli/pull/37",
+  "nextSafeAction": "steward_open_pr",
+  "updatedAt": "2026-07-08T21:35:00.000Z"
+}

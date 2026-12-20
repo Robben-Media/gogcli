@@ -1,0 +1,791 @@
+<!-- /autoplan restore point: /Users/jeremydjohnson/.gstack/projects/Robben-Media-gogcli/main-autoplan-restore-20260704-153656.md -->
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Project Improvement Automation Plan</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --ink: #17202a;
+      --muted: #5f6b7a;
+      --line: #d8dee8;
+      --soft: #f5f7fa;
+      --accent: #146c7c;
+      --accent-soft: #e5f4f6;
+      --warn: #8a5a00;
+      --warn-soft: #fff5d8;
+      --good: #23633a;
+      --good-soft: #e7f5eb;
+      --bad: #8f2f2f;
+      --bad-soft: #fde8e8;
+    }
+
+    body {
+      margin: 0;
+      background: #ffffff;
+      color: var(--ink);
+      font: 15px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+
+    main {
+      max-width: 1080px;
+      margin: 0 auto;
+      padding: 40px 24px 64px;
+    }
+
+    header {
+      border-bottom: 1px solid var(--line);
+      margin-bottom: 28px;
+      padding-bottom: 20px;
+    }
+
+    h1 {
+      font-size: 32px;
+      line-height: 1.15;
+      margin: 0 0 10px;
+      letter-spacing: 0;
+    }
+
+    h2 {
+      font-size: 22px;
+      margin: 32px 0 12px;
+      letter-spacing: 0;
+    }
+
+    h3 {
+      font-size: 17px;
+      margin: 22px 0 8px;
+      letter-spacing: 0;
+    }
+
+    p {
+      margin: 0 0 12px;
+    }
+
+    ul, ol {
+      margin: 8px 0 16px 22px;
+      padding: 0;
+    }
+
+    li {
+      margin: 5px 0;
+    }
+
+    code {
+      background: var(--soft);
+      border: 1px solid var(--line);
+      border-radius: 4px;
+      padding: 1px 4px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.92em;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 12px 0 20px;
+      table-layout: fixed;
+    }
+
+    th, td {
+      border: 1px solid var(--line);
+      padding: 10px 12px;
+      text-align: left;
+      vertical-align: top;
+      overflow-wrap: anywhere;
+    }
+
+    th {
+      background: var(--soft);
+      font-weight: 650;
+    }
+
+    .meta {
+      color: var(--muted);
+      margin: 0;
+    }
+
+    .callout {
+      border: 1px solid var(--line);
+      border-left: 5px solid var(--accent);
+      background: var(--accent-soft);
+      padding: 14px 16px;
+      margin: 18px 0;
+      border-radius: 6px;
+    }
+
+    .warn {
+      border-left-color: var(--warn);
+      background: var(--warn-soft);
+    }
+
+    .good {
+      border-left-color: var(--good);
+      background: var(--good-soft);
+    }
+
+    .bad {
+      border-left-color: var(--bad);
+      background: var(--bad-soft);
+    }
+
+    .pill {
+      display: inline-block;
+      border-radius: 999px;
+      padding: 2px 8px;
+      font-size: 12px;
+      font-weight: 650;
+      border: 1px solid var(--line);
+      background: #fff;
+      color: var(--ink);
+      white-space: nowrap;
+    }
+
+    .pill.good {
+      border-color: #9ac8a8;
+      color: var(--good);
+      background: var(--good-soft);
+    }
+
+    .pill.warn {
+      border-color: #dbbd67;
+      color: var(--warn);
+      background: var(--warn-soft);
+    }
+
+    .pill.bad {
+      border-color: #e0a1a1;
+      color: var(--bad);
+      background: var(--bad-soft);
+    }
+
+    .two-col {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 16px;
+    }
+
+    @media (max-width: 760px) {
+      main {
+        padding: 28px 16px 48px;
+      }
+
+      h1 {
+        font-size: 26px;
+      }
+
+      .two-col {
+        grid-template-columns: 1fr;
+      }
+    }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Project Improvement Automation Plan</h1>
+    <p class="meta">Scope: generalized project improvement loops, with <code>gogcli</code> and <code>meal-planning</code> as the first migration targets. Prepared July 4, 2026.</p>
+  </header>
+
+  <section>
+    <h2>Executive Summary</h2>
+    <div class="callout">
+      <p><strong>Recommendation:</strong> extract the recurring audit/execute/verify/PR-steward pattern into a project-agnostic improvement harness. The current Codex automations should be treated as the first implementation path, not the product boundary. The system should continuously brainstorm useful project improvements, execute one safe unit at a time, verify the actual result, steward the PR, and stay quiet unless it cannot safely proceed.</p>
+    </div>
+    <p>The automations have produced real shipped work. The problem is not that the system is fake. The problem is that the execution lane has no durable control plane: no project registry, no freshness contract, no proof that candidates are not already landed, no enforced verification loop, and no PR steward that can close the loop after work is opened.</p>
+    <p><code>meal-planning</code> shows the healthy path: audit PR #53 landed, then execute shipped PRs #54, #55, and #56. <code>gogcli</code> shows the broken path: audit PR #35 contains refreshed tasks, but it is still open, so daily execution keeps reading stale Top 3 tasks from <code>main</code> and correctly no-ops. That diagnosis is useful, but the fix should generalize to any repo or project Jeremy chooses.</p>
+    <p>The audit lane should produce an eight-task weekly queue: enough for seven daily execution chances plus one buffer item. Each queued task must include its own verification contract before it is eligible for execution. The execute lane should take the first pending safe task, implement it, run targeted and project-level validation, then pass the PR to a steward lane that can review, repair, merge, and update state.</p>
+    <p>The target behavior is simple: Jeremy should not have to monitor these automations. Successful runs should create, verify, advance, and merge valid PRs. Blocked runs should become internal state that the next automation can act on. Human attention should only be needed when the system has no safe next action.</p>
+  </section>
+
+  <section>
+    <h2>Autoplan Review Decision</h2>
+    <div class="callout good">
+      <p><strong>Revised direction:</strong> build a generic project improvement harness. Do not keep this scoped to CLIs, Google tooling, or Codex-only automations. A project can be a CLI, web app, content/reporting system, local agent tool, family operations app, or any repo with a testable improvement loop.</p>
+    </div>
+    <table>
+      <thead>
+        <tr>
+          <th>Question</th>
+          <th>Decision</th>
+          <th>Why</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>What is the product?</td>
+          <td>A silent-by-default project improvement control plane.</td>
+          <td>The repeatable value is not "update this CLI"; it is "keep this project getting measurably better without Jeremy babysitting it."</td>
+        </tr>
+        <tr>
+          <td>What is the unit of onboarding?</td>
+          <td>A project registry entry.</td>
+          <td>Adding a new project should mostly mean defining repo path, GitHub repo, project type, allowed work, verification commands, branch policy, model routing, and merge policy.</td>
+        </tr>
+        <tr>
+          <td>Who owns truth?</td>
+          <td>The harness owns state; models perform bounded roles.</td>
+          <td>Prompt-only state is too easy to drift. Models can brainstorm, code, and review, but the harness should own queue state, PR state, retries, and merge gates.</td>
+        </tr>
+        <tr>
+          <td>What must every task prove?</td>
+          <td>It must prove the work matters and prove the implementation works.</td>
+          <td>Brainstorming without verification creates noise. Execution without post-change validation creates PR debt.</td>
+        </tr>
+        <tr>
+          <td>What should Jeremy see?</td>
+          <td>Nothing during healthy operation.</td>
+          <td>Routine success, waiting, retries, stale queues, and landed work should be machine state. Jeremy should only see true exceptions or requested summaries.</td>
+        </tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>Target Architecture</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Layer</th>
+          <th>Responsibility</th>
+          <th>Implementation Direction</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>Project registry</td>
+          <td>Defines every project the loop may improve.</td>
+          <td>One config entry per project: repo path, GitHub slug, project type, schedules, allowed file zones, forbidden actions, test commands, build commands, deploy policy, branch naming, and merge policy.</td>
+        </tr>
+        <tr>
+          <td>Brainstorm lane</td>
+          <td>Audits the project and creates a ranked improvement queue.</td>
+          <td>Produces a human-readable audit plus machine-readable queue sidecar. Exactly eight ready tasks when possible, each with functional value, scope, risk, and verification proof.</td>
+        </tr>
+        <tr>
+          <td>Execute lane</td>
+          <td>Implements exactly one safe task.</td>
+          <td>Selects the first pending safe item, proves it is not already landed, applies the smallest useful change, and runs the task's verification contract before opening a PR.</td>
+        </tr>
+        <tr>
+          <td>Verification lane</td>
+          <td>Checks that the implementation actually works.</td>
+          <td>Runs targeted tests, repo-level tests, command/browser checks when relevant, lint/build gates, and artifact-specific checks. A task cannot become PR-ready without recorded verification evidence.</td>
+        </tr>
+        <tr>
+          <td>PR steward lane</td>
+          <td>Moves opened PRs to merge or blocked state.</td>
+          <td>Checks CI, review comments, merge conflicts, branch freshness, scope drift, and verification logs. It can apply tiny safe fixes, re-run verification, merge when gates pass, and update queue state.</td>
+        </tr>
+        <tr>
+          <td>State ledger</td>
+          <td>Records the system's truth.</td>
+          <td>Project queue state tracks audit baseline, item status, selected worker, PR number, verification status, merge state, retries, blocker reason, and next safe action.</td>
+        </tr>
+        <tr>
+          <td>Exception policy</td>
+          <td>Decides when Jeremy must be interrupted.</td>
+          <td>No human-facing output for routine success or routine waiting. Escalate only for repeated unrecoverable blockers, policy ambiguity, destructive risk, credentials, product judgment, or merge uncertainty.</td>
+        </tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>Model Routing</h2>
+    <div class="callout warn">
+      <p><strong>Important correction:</strong> GLM/ZAI should be invoked through the coding-capable input/interface, not the basic API input. Basic chat-style API use is the wrong path for repository execution because it loses the coding harness semantics that matter for file edits, tests, and tool discipline.</p>
+    </div>
+    <table>
+      <thead>
+        <tr>
+          <th>Model/System</th>
+          <th>Primary Role</th>
+          <th>Routing Rule</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>Codex</td>
+          <td>High-trust reviewer, verifier, merge gate, and complex execution worker.</td>
+          <td>Use for high-risk changes, ambiguous scope, final QC, PR stewardship, and any task where correctness matters more than cost.</td>
+        </tr>
+        <tr>
+          <td>GLM/ZAI coding interface</td>
+          <td>Primary lower-cost coding worker for bounded implementation tasks.</td>
+          <td>Use when the task is well-scoped, verification is explicit, and the coding interface can edit, test, and report evidence. Do not route through the basic API input.</td>
+        </tr>
+        <tr>
+          <td>Grok Coding</td>
+          <td>Secondary high-capacity coding worker and alternate reviewer.</td>
+          <td>Use for parallel implementation/review capacity, especially when Codex capacity should be preserved or when a second opinion is valuable.</td>
+        </tr>
+        <tr>
+          <td>OpenCode-go</td>
+          <td>Backup harness or fallback worker path.</td>
+          <td>Do not make this the primary path yet because local usage history is thin. Keep it available for overflow, experiments, or cases where its provider routing is the easiest way to reach a coding model.</td>
+        </tr>
+        <tr>
+          <td>Basic API model calls</td>
+          <td>Classification, summarization, small planning transforms.</td>
+          <td>Never use as the executor for repo mutations. It can enrich queue metadata, but it should not be trusted to perform code work without a coding harness and verification loop.</td>
+        </tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>Verification Contract</h2>
+    <p>Every brainstormed task must include a verification contract before it enters the executable queue. Every executed task must satisfy that contract before PR stewardship can mark it ready.</p>
+    <table>
+      <thead>
+        <tr>
+          <th>Verification Type</th>
+          <th>Required When</th>
+          <th>Examples</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>Targeted tests</td>
+          <td>Any code behavior changes.</td>
+          <td>Unit tests for changed functions, regression tests for the reported issue, fixture-level tests for generated output.</td>
+        </tr>
+        <tr>
+          <td>Project gate</td>
+          <td>Before PR-ready state unless the repo declares a cheaper safe gate.</td>
+          <td><code>make ci</code>, <code>go test ./...</code>, <code>bun test</code>, <code>pnpm test</code>, lint/build commands from project config.</td>
+        </tr>
+        <tr>
+          <td>Behavior probe</td>
+          <td>CLI, app, reporting, generated artifact, or workflow changes.</td>
+          <td>Run the changed command, inspect JSON/plain output, browser smoke test, render report, compare generated artifact, verify exit code.</td>
+        </tr>
+        <tr>
+          <td>Duplicate-work proof</td>
+          <td>Before creating a branch for any queue item.</td>
+          <td>Search merged PRs, open PRs, branch history, and touched files for evidence that the task already landed or is already in flight.</td>
+        </tr>
+        <tr>
+          <td>PR steward proof</td>
+          <td>Before merge.</td>
+          <td>CI passing, checks complete, no unresolved actionable review comments, no conflicts, diff still scoped, queue state updated.</td>
+        </tr>
+      </tbody>
+    </table>
+    <div class="callout bad">
+      <p><strong>Gate:</strong> if a task cannot state how it will verify the improvement before implementation begins, it should not be executed automatically. It can remain in brainstorm output as an excluded or human-review item.</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>Generic Project Registry</h2>
+    <pre><code>{
+  "projectId": "gogcli",
+  "kind": "cli",
+  "repoPath": "/Users/jeremydjohnson/projects/gogcli",
+  "github": "Robben-Media/gogcli",
+  "defaultBranch": "main",
+  "audit": {
+    "schedule": "weekly",
+    "queueDepth": 8,
+    "reportPath": ".codex/audits/gogcli-audit-latest.md",
+    "statePath": ".codex/audits/gogcli-queue-state.json"
+  },
+  "execution": {
+    "allowedRisk": ["low", "medium"],
+    "oneTaskPerRun": true,
+    "branchPrefix": "ai-improvement/"
+  },
+  "verification": {
+    "targetedRequired": true,
+    "projectGate": "make ci",
+    "behaviorProbe": "task-defined"
+  },
+  "models": {
+    "brainstorm": "Codex or Grok",
+    "executePrimary": "GLM/ZAI coding interface",
+    "executeFallback": "Codex",
+    "review": "Codex",
+    "backup": "OpenCode-go"
+  },
+  "notifications": {
+    "routine": "silent",
+    "exceptionsOnly": true
+  }
+}</code></pre>
+  </section>
+
+  <section>
+    <h2>Implementation Sequence</h2>
+    <ol>
+      <li><strong>Define the generic contract first.</strong> Write the project registry schema, queue state schema, verification result schema, and PR steward gates before adding more project-specific automations.</li>
+      <li><strong>Keep the current Codex prompt patches as the bridge.</strong> The existing <code>gogcli</code> and <code>meal-planning</code> prompt updates reduce immediate stale-work risk while the harness is built.</li>
+      <li><strong>Build the harness around one registry entry.</strong> Start with <code>gogcli</code> because it has the clearest failure case: open audit PR #35, stale executed tasks #32-#34, and a known need for PR stewardship.</li>
+      <li><strong>Add <code>meal-planning</code> as the second registry entry.</strong> It proves the healthy path and exhaustion path: audit PR #53, execute PRs #54-#56, and the need for fresh queue generation after the week is consumed.</li>
+      <li><strong>Route execution through coding-capable workers.</strong> Use GLM/ZAI coding interface or Grok for bounded implementation work, Codex for QC/review/merge gates, and OpenCode-go only as backup until it has more local proof.</li>
+      <li><strong>Require verification evidence before PR-ready.</strong> A PR opened without targeted tests, project gate, behavior probe where relevant, and recorded validation should remain in <code>verification_failed</code> or <code>needs_verification</code>, not <code>ready_to_merge</code>.</li>
+      <li><strong>Add PR stewardship only after verification state exists.</strong> The steward can safely merge only if it can read objective verification results, CI status, review status, diff scope, and queue state.</li>
+      <li><strong>Generalize onboarding.</strong> After two projects work end-to-end, add project templates for CLI, web app, reporting app, content/docs repo, and local tooling repo.</li>
+    </ol>
+  </section>
+
+  <section>
+    <h2>Implementation Status</h2>
+    <div class="callout good">
+      <p><strong>Built:</strong> the first PI-backed project improvement harness is implemented in <code>/Users/jeremydjohnson/projects/pi</code>. It is installed as a dry-run, state-first coordinator by default, with no brainstorm/execute/steward mutation lanes enabled until the registry and verification behavior are approved.</p>
+    </div>
+    <table>
+      <thead>
+        <tr>
+          <th>Artifact</th>
+          <th>Path</th>
+          <th>Purpose</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>Harness runner</td>
+          <td><code>/Users/jeremydjohnson/projects/pi/src/project-improvement-harness.js</code></td>
+          <td>Validates project registry, initializes state, chooses next safe action, routes work to PI coding sessions, and enforces verification-first prompts.</td>
+        </tr>
+        <tr>
+          <td>Central registry</td>
+          <td><code>/Users/jeremydjohnson/.codex/project-improvement/projects.json</code></td>
+          <td>Defines <code>gogcli</code> and <code>meal-planning</code> as the first two project entries, including model routing, verification gates, queue paths, branch policy, and silent notification policy.</td>
+        </tr>
+        <tr>
+          <td>Harness state</td>
+          <td><code>/Users/jeremydjohnson/projects/pi/.state/project-improvement-state.json</code></td>
+          <td>Tracks each registered project's phase, queue, open PR, next safe action, blockers, and update time.</td>
+        </tr>
+        <tr>
+          <td>LaunchAgent template</td>
+          <td><code>/Users/jeremydjohnson/projects/pi/launchd/com.robben.pi-project-improvement.plist</code></td>
+          <td>Runs one PI harness pass per hour when installed. Defaults remain dry-run/state-only unless env gates are changed.</td>
+        </tr>
+        <tr>
+          <td>Tests</td>
+          <td><code>/Users/jeremydjohnson/projects/pi/test/project-improvement-harness.test.js</code></td>
+          <td>Covers registry validation, Z-AI coding-runner guardrails, disabled-lane behavior, duplicate-work proof prompts, and verification contract prompts.</td>
+        </tr>
+      </tbody>
+    </table>
+    <p><strong>Verified:</strong> <code>npm test</code>, <code>node --check</code>, <code>npm run improve:validate</code>, <code>npm run improve:setup</code>, <code>npm run improve:status</code>, and <code>npm run improve:dry-run</code> all pass.</p>
+    <p><strong>Provider correction:</strong> the earlier <code>openrouter/z-ai/glm-5.1</code> brainstorm output was rejected and removed because the required route is ZAI's coding endpoint, not OpenRouter. The harness now rejects OpenRouter for primary GLM/ZAI brainstorm and execute routes.</p>
+    <p><strong>GLM/ZAI route status:</strong> direct PI routing with <code>--provider zai --model glm-5.1</code> is the required path, but PI currently reports <code>No API key found for zai</code>. The <code>gogcli</code> brainstorm and execute lanes remain disabled until a ZAI API key is available to PI through its normal auth/env mechanism.</p>
+  </section>
+
+  <section>
+    <h2>What I Researched</h2>
+    <ul>
+      <li>Codex automation records are local cron automations stored at <code>/Users/jeremydjohnson/.codex/automations/&lt;id&gt;/automation.toml</code>, with run notes in sibling <code>memory.md</code> files.</li>
+      <li>The app exposes the same records through <code>automation_update</code>. The relevant fields are <code>id</code>, <code>kind</code>, <code>prompt</code>, <code>status</code>, <code>rrule</code>, <code>model</code>, <code>reasoning_effort</code>, <code>execution_environment</code>, and <code>cwds</code>.</li>
+      <li>These four automations are <code>ACTIVE</code> cron automations running in <code>worktree</code> execution environments.</li>
+      <li>There are also paused <code>rm-report</code> audit, execute, and PR-steward automations, which confirms the pattern already wants to span more than CLI repos.</li>
+      <li>The audit automations are constrained to update exactly one audit report file and push exactly one audit PR branch.</li>
+      <li>The execute automations are constrained to select exactly one task from the audit report Top 3 and open exactly one task PR.</li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>Current State</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Automation</th>
+          <th>Schedule</th>
+          <th>Reads/Writes</th>
+          <th>Observed State</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>gogcli-audit-brainstorm</code></td>
+          <td>Weekly Sunday 9:00</td>
+          <td>Writes <code>.codex/audits/gogcli-audit-latest.md</code> on <code>ai-audit/gogcli-latest</code></td>
+          <td><span class="pill warn">Open handoff</span> PR #35 has refreshed Top 3 tasks, but it is not merged.</td>
+        </tr>
+        <tr>
+          <td><code>gogcli-execute-ideas</code></td>
+          <td>Daily 9:00</td>
+          <td>Reads <code>.codex/audits/gogcli-audit-latest.md</code> from its worktree/main baseline</td>
+          <td><span class="pill bad">Looping no-op</span> It keeps seeing already-merged #32, #33, and #34 because those are still the Top 3 on <code>main</code>.</td>
+        </tr>
+        <tr>
+          <td><code>meal-planning-audit-brainstorm</code></td>
+          <td>Weekly Sunday 9:20</td>
+          <td>Writes <code>.codex/audits/meal-planning-audit-latest.md</code> on <code>ai-audit/meal-planning-latest</code></td>
+          <td><span class="pill good">Worked</span> PR #53 merged with refreshed tasks.</td>
+        </tr>
+        <tr>
+          <td><code>meal-planning-execute-ideas</code></td>
+          <td>Daily 9:35</td>
+          <td>Reads <code>.codex/audits/meal-planning-audit-latest.md</code></td>
+          <td><span class="pill warn">Queue exhausted</span> It executed #54, #55, and #56, then correctly no-ops until the audit refreshes again.</td>
+        </tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>Root Cause</h2>
+    <div class="two-col">
+      <div class="callout bad">
+        <h3>Freshness Gap</h3>
+        <p>Execute reads the audit report that is available on its checkout. It does not first ask whether a newer audit PR exists. That makes an open audit PR invisible to the execution lane.</p>
+      </div>
+      <div class="callout bad">
+        <h3>Exhaustion Gap</h3>
+        <p>When all Top 3 tasks are merged, execute can only no-op. It does not escalate the state into a clear "audit refresh required" control path.</p>
+      </div>
+      <div class="callout warn">
+        <h3>Schedule Mismatch</h3>
+        <p>Audit is weekly, execute is daily. A three-task queue can be exhausted by Wednesday even when everything is working. The weekly audit needs enough queued work to cover the full execution window.</p>
+      </div>
+      <div class="callout warn">
+        <h3>Markdown As State</h3>
+        <p>The audit markdown is doing double duty as human report and machine queue. That can work, but only if the prompts enforce freshness, baseline commit, and task status checks.</p>
+      </div>
+      <div class="callout bad">
+        <h3>Silent Non-Progress</h3>
+        <p>The system does not currently convert a blocked or exhausted run into a next action. It just ends, which means Jeremy has to notice the absence of useful work.</p>
+      </div>
+      <div class="callout warn">
+        <h3>No State Contract</h3>
+        <p>Each run reasons from files, PRs, and memory, but there is no durable contract that says which queue item is pending, executing, landed, stale, exhausted, or blocked.</p>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Fix Options</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Option</th>
+          <th>What Changes</th>
+          <th>Pros</th>
+          <th>Cons</th>
+          <th>Recommendation</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>Prompt-only guardrails</td>
+          <td>Update execute prompts to check open audit PRs, read <code>origin/main</code>, detect exhausted Top 3, and stop with explicit state.</td>
+          <td>Lowest risk, fast to implement, fits current Codex automation model.</td>
+          <td>Still relies on prompt compliance and markdown parsing.</td>
+          <td><span class="pill good">Do first</span></td>
+        </tr>
+        <tr>
+          <td>Schedule tuning</td>
+          <td>Keep audit Sunday; run execute only Mon-Wed or Mon-Fri after audit has had a chance to land.</td>
+          <td>Reduces noisy weekend/daily no-ops.</td>
+          <td>Does not solve open audit PR invisibility by itself.</td>
+          <td><span class="pill good">Do with guardrails</span></td>
+        </tr>
+        <tr>
+          <td>Internal state ledger</td>
+          <td>Add a small machine-readable state file per repo with audit baseline, eight ranked queue items, item states, linked PRs, and next safe action.</td>
+          <td>Makes stale work mechanically visible to the automation without asking Jeremy to watch a dashboard.</td>
+          <td>Requires changing the audit constraints from one-file-only to allow a state sidecar.</td>
+          <td><span class="pill good">Recommended</span></td>
+        </tr>
+        <tr>
+          <td>Coordinator automation</td>
+          <td>Add a quiet coordinator that inspects audit PRs, execute PRs, and state files, then nudges the right automation path without routine user-facing reporting.</td>
+          <td>Turns the four automations into one closed workflow instead of isolated cron jobs.</td>
+          <td>One more automation to maintain.</td>
+          <td><span class="pill warn">Phase 2</span></td>
+        </tr>
+        <tr>
+          <td>Machine-readable audit sidecar</td>
+          <td>Add <code>.codex/audits/*-queue.json</code> with task IDs, baseline, status, and PR evidence.</td>
+          <td>Cleaner state model, less markdown parsing.</td>
+          <td>Requires changing audit constraints from one-file-only to two-file audit output.</td>
+          <td><span class="pill warn">Later, if needed</span></td>
+        </tr>
+        <tr>
+          <td>Exception-only notification</td>
+          <td>Only surface a user-facing message when the system cannot proceed safely after retrying the internal next action.</td>
+          <td>Preserves the "just work" expectation while avoiding infinite silent failure.</td>
+          <td>Needs a strict definition of what counts as unrecoverable.</td>
+          <td><span class="pill good">Use sparingly</span></td>
+        </tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>Recommended Plan</h2>
+    <ol>
+      <li><strong>Land or close the current <code>gogcli</code> audit gap.</strong> Review PR #35. If it is still valid, merge it so <code>main</code> contains the refreshed Top 3. If it is stale, refresh it once, then merge.</li>
+      <li><strong>Patch both execute automation prompts.</strong> Add a required preflight before task selection:
+        <ul>
+          <li>Fetch <code>origin/main</code> and the audit branch.</li>
+          <li>Read the audit file from <code>origin/main:&lt;audit-file&gt;</code>, not from whatever local checkout happens to contain.</li>
+          <li>Check for an open audit PR for the repo's audit branch.</li>
+          <li>If the open audit PR changes the audit file and is newer than <code>origin/main</code>, stop with <code>PENDING_AUDIT_PR</code>, write internal state, and do not execute stale tasks.</li>
+          <li>If no open audit PR exists, evaluate Top 3 against <code>origin/main</code> and recent PRs.</li>
+          <li>If all Top 3 are already merged, stop with <code>AUDIT_EXHAUSTED</code>, write internal state, and leave the audit lane as the next safe action.</li>
+        </ul>
+      </li>
+      <li><strong>Expand audit output from Top 3 to an eight-task weekly queue.</strong> The audit report should still identify the top three highest-value tasks for human readability, but the executable queue should contain eight ranked tasks:
+        <ul>
+          <li>Ranks 1-3: highest-value ready tasks.</li>
+          <li>Ranks 4-7: normal daily queue depth for the rest of the week.</li>
+          <li>Rank 8: buffer task in case one item is skipped, already solved, or blocked.</li>
+          <li>Each task must be independently shippable as one PR.</li>
+        </ul>
+      </li>
+      <li><strong>Add a state sidecar that automations own.</strong> Allow each audit lane to update one small JSON file next to the markdown report:
+        <ul>
+          <li><code>.codex/audits/&lt;repo&gt;-queue-state.json</code></li>
+          <li>Fields: <code>auditBaseline</code>, <code>auditPr</code>, <code>queue</code>, <code>currentItem</code>, <code>nextSafeAction</code>, <code>updatedAt</code>.</li>
+          <li>States: <code>pending_audit_merge</code>, <code>ready_to_execute</code>, <code>executing</code>, <code>landed</code>, <code>exhausted</code>, <code>blocked_needs_human</code>.</li>
+          <li>Default user-facing behavior: no report, no ping, no dashboard requirement.</li>
+        </ul>
+      </li>
+      <li><strong>Patch both audit automation prompts.</strong> Add a mandatory final handoff block in the audit PR body, audit report, and state sidecar:
+        <ul>
+          <li><code>Audit baseline:</code> exact <code>origin/main</code> SHA audited.</li>
+          <li><code>Supersedes:</code> previous Top 3 task names and their landed PRs/commits.</li>
+          <li><code>Execution queue:</code> exact current eight task titles, ranked in execution order.</li>
+          <li><code>Execution status:</code> "ready after this PR merges".</li>
+        </ul>
+      </li>
+      <li><strong>Adjust schedules after prompt patching.</strong> Keep audits weekly Sunday. Run execute Monday-Friday only, with the state gate deciding whether there is real work. Do this only after the prompt guardrails are in place.</li>
+      <li><strong>Add exception-only escalation.</strong> If an automation has the same unrecoverable state for repeated runs and no safe automation can advance it, then and only then surface <code>blocked_needs_human</code>. Normal states should be handled by subsequent automation runs.</li>
+      <li><strong>Handle first-run bootstrap.</strong> If the queue sidecar is missing because the new system has not produced one yet, execute should enter <code>LEGACY_AUDIT_BOOTSTRAP</code>: read the legacy audit from <code>origin/main</code>, use the existing Top 3 as a temporary queue, write the sidecar, and continue only after checking that each candidate is not already landed.</li>
+      <li><strong>Prove candidates are not already landed.</strong> Before opening any task PR, execute must search recent merged PRs and <code>origin/main</code> history. Already-landed tasks are marked <code>landed</code> in queue state and skipped.</li>
+    </ol>
+  </section>
+
+  <section>
+    <h2>Prompt Patch Sketch</h2>
+    <h3>Execute Automation Preflight</h3>
+    <pre><code>MANDATORY PREFLIGHT BEFORE READING TOP 3
+
+1. Fetch current refs:
+   git fetch origin main &lt;audit-branch&gt; --prune
+
+2. Check for an open audit PR:
+   gh pr list --head &lt;audit-branch&gt; --base main --state open --json number,title,updatedAt,url,files
+
+3. If an open audit PR exists and it changes the audit report file:
+   - Read the Top 3 from the audit PR branch.
+   - Read the Top 3 from origin/main.
+   - If they differ, STOP.
+   - Write queue state: pending_audit_merge.
+   - Do not execute tasks from origin/main.
+
+4. If no open audit PR exists:
+   - Read the audit report from origin/main:&lt;audit-file&gt;.
+   - Evaluate Top 3 against origin/main commit history and PR state.
+
+5. If every Top 3 task is already merged:
+   - STOP.
+   - Write queue state: exhausted.
+   - Set nextSafeAction: run audit refresh.
+   - Do not branch, commit, push, or open a PR.
+
+6. If the queue sidecar is missing on origin/main:
+   - Enter LEGACY_AUDIT_BOOTSTRAP.
+   - Build a temporary queue from the eight-task section if present, otherwise from the legacy Top 3.
+   - Before executing any item, search recent merged PRs and origin/main history.
+   - Mark already-landed items landed and continue.
+</code></pre>
+
+    <h3>Audit Automation Handoff Block</h3>
+    <pre><code>FINAL HANDOFF BLOCK
+
+Audit baseline:
+- origin/main SHA:
+- Existing audit PR:
+- Previous Top 3 status:
+
+Execution queue after merge:
+1.
+2.
+3.
+4.
+5.
+6.
+7.
+8.
+
+Execution instruction:
+- Execute automation may select from this queue only after this audit PR is merged into main.
+- If this PR remains open, execute automation must stop with PENDING_AUDIT_PR.
+</code></pre>
+
+    <h3>Queue State Sidecar</h3>
+    <pre><code>{
+  "repo": "gogcli",
+  "auditBaseline": "origin/main SHA",
+  "auditPr": {
+    "number": 35,
+    "state": "open",
+    "url": "https://github.com/..."
+  },
+  "queue": [
+    {
+      "rank": 1,
+      "title": "Add offset paging to Analytics reports",
+      "state": "ready_to_execute",
+      "pr": null
+    },
+    {
+      "rank": 8,
+      "title": "Buffer task selected by weekly audit",
+      "state": "ready_to_execute",
+      "pr": null
+    }
+  ],
+  "nextSafeAction": "wait_for_audit_pr_merge",
+  "updatedAt": "2026-07-04T00:00:00Z"
+}</code></pre>
+  </section>
+
+  <section>
+    <h2>Validation Plan</h2>
+    <ul>
+      <li><strong>Dry run against current <code>gogcli</code> state:</strong> execute preflight should detect open PR #35 and return <code>PENDING_AUDIT_PR</code>, not re-check #32-#34.</li>
+      <li><strong>State proof for current <code>gogcli</code> state:</strong> the sidecar should show <code>pending_audit_merge</code> or equivalent next action, with no new task branch and no stale PR.</li>
+      <li><strong>Dry run after merging or simulating PR #35:</strong> execute should select "Add offset paging to Analytics reports" as the next task.</li>
+      <li><strong>Dry run against current <code>meal-planning</code> state:</strong> execute should return <code>AUDIT_EXHAUSTED</code> because #54, #55, and #56 are merged.</li>
+      <li><strong>Silent success proof:</strong> a healthy run should either open/advance a valid PR or update internal state for the next automation. It should not require Jeremy to notice routine state.</li>
+      <li><strong>Audit run verification:</strong> audit PR body must include baseline SHA, previous Top 3 status, and execution queue.</li>
+      <li><strong>No duplicate PR proof:</strong> after two consecutive exhausted dry runs, there should be no new task branch and no new PR.</li>
+    </ul>
+    <h3>Test Results - July 4, 2026</h3>
+    <ul>
+      <li><strong>Prompt contract:</strong> all four live automation prompts contain the eight-task queue, sidecar, handoff, preflight, landed-check, and exception-only escalation rules.</li>
+      <li><strong><code>gogcli</code> current-state preflight:</strong> open audit PR #35 is detected and its changed file list includes <code>.codex/audits/gogcli-audit-latest.md</code>, so execute should stop as <code>PENDING_AUDIT_PR</code>.</li>
+      <li><strong><code>meal-planning</code> current-state preflight:</strong> no open audit PR exists, the audit branch absence is nonfatal, the audit markdown exists on <code>origin/main</code>, and missing sidecar state triggers <code>LEGACY_AUDIT_BOOTSTRAP</code>.</li>
+      <li><strong>Legacy stale-task proof:</strong> current legacy Top 3 items in both repos have merged PR evidence, so execute has data to mark them landed instead of opening duplicate PRs.</li>
+      <li><strong>Automation load proof:</strong> all local automation TOML files parse successfully and the Codex app renders the updated automation cards.</li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>Operating Rule</h2>
+    <div class="callout good">
+      <p><strong>Default:</strong> the system should not tell Jeremy anything. It should work, create valid PRs, avoid stale work, and preserve internal state for the next automation run.</p>
+    </div>
+    <ul>
+      <li>Routine success: open or advance a valid PR.</li>
+      <li>Routine waiting: write internal state and let the next scheduled automation handle it.</li>
+      <li>Stale queue: refuse to execute and set the next safe action to audit refresh or audit merge.</li>
+      <li>Human escalation: only after repeated unrecoverable states where no automation can safely proceed.</li>
+    </ul>
+    <div class="callout good">
+      <p><strong>Suggested next action:</strong> define the generic project registry and verification/state schemas, then wrap the existing <code>gogcli</code> and <code>meal-planning</code> automations as the first two registry entries. Keep the current Codex prompt fixes as the bridge, then add the PR steward loop so verified work can be merged without Jeremy monitoring routine state.</p>
+    </div>
+  </section>
+</main>
+</body>
+</html>
