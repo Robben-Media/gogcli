@@ -22,8 +22,8 @@ func validateDraft(in DraftInput) error {
 	return validateExpectedDigest(in.ExpectedContentDigest)
 }
 
-func validateSend(in SendInput) error {
-	if a := in.SentApproval; a != nil {
+func validateSentApproval(a *SentApproval) error {
+	if a != nil {
 		if blank(a.ApprovalRef) || len(a.ApprovalRef) > 128 || strings.IndexFunc(a.ApprovalRef, unicode.IsControl) >= 0 || len(a.MessageIDs) == 0 || len(a.MessageIDs) > 256 {
 			return invalid("sent_approval requires a short approval_ref and 1-256 message_ids")
 		}
@@ -33,6 +33,14 @@ func validateSend(in SendInput) error {
 				return invalid("invalid sent_approval message ID")
 			}
 		}
+	}
+
+	return nil
+}
+
+func validateSend(in SendInput) error {
+	if err := validateSentApproval(in.SentApproval); err != nil {
+		return err
 	}
 
 	if err := validateEmailRequest(in.EmailRequest); err != nil {

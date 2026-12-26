@@ -30,7 +30,10 @@ type fixture struct {
 }
 
 type fakeTransport struct {
+	sender, hosted     string
 	sentList           string
+	listResponse       func(string) string
+	searches           []string
 	sentMetadata       map[string]string
 	search             *http.Request
 	signature          string
@@ -89,17 +92,26 @@ func (t *fakeTransport) RoundTrip(request *http.Request) (*http.Response, error)
 	response := "{}"
 
 	switch {
+	case request.URL.Path == "/v1/userinfo":
+		response = fmt.Sprintf(`{"sub":"account-sub","hd":%q}`, t.hosted)
 	case request.URL.Path == "/gmail/v1/users/me/messages":
 		t.search = request
+		q := request.URL.Query().Get("q")
+		t.searches = append(t.searches, q)
 
 		response = `{"resultSizeEstimate":0}`
-		if t.sentList != "" {
+		if t.listResponse != nil {
+			response = t.listResponse(q)
+		} else if t.sentList != "" {
 			response = t.sentList
 		}
 	case t.sentMetadata[request.URL.Path] != "":
 		response = t.sentMetadata[request.URL.Path]
 	case strings.HasSuffix(request.URL.Path, "/settings/sendAs"):
 		response = fmt.Sprintf(`{"sendAs":[{"sendAsEmail":"alice@example.com","displayName":"Alice Example","isPrimary":%t,"verificationStatus":%q,"signature":%q}]}`, !t.customAlias, t.verificationStatus, t.signature)
+		if t.sender != "" {
+			response = strings.Replace(response, "alice@example.com", t.sender, 1)
+		}
 	case strings.HasPrefix(request.URL.Path, "/gmail/v1/users/me/messages/") && request.URL.Path != "/gmail/v1/users/me/messages/send":
 		response = `{"id":"source-message","threadId":"thread-1","payload":{"headers":[
 			{"name":"Message-ID","value":"<original@mail.example>"},
@@ -275,10 +287,10 @@ func TestDraftComposesMIMEAndPreservesReplyThread(t *testing.T) {
 func TestSendMalformedSuccessfulBodyIsOutcomeUnknown(t *testing.T) {
 	f := newFixture("<p>Alice Example</p>")
 	f.transport.writeResponse = "not-json"
-	_, err := send(testContext(t, 3), f, identity(), SendInput{EmailRequest: validRequest()})
+	_, err := send(testContext(t, 4), f, identity(), SendInput{EmailRequest: validRequest()})
 	requireSafeError(t, err, mcpcontract.OutcomeUnknown)
 
-	if len(f.transport.paths) != 3 || len(f.transport.writeBody) == 0 {
+	if len(f.transport.paths) != 4 || len(f.transport.writeBody) == 0 {
 		t.Fatalf("paths = %#v, write bytes = %d", f.transport.paths, len(f.transport.writeBody))
 	}
 
@@ -291,7 +303,7 @@ func TestSendMalformedSuccessfulBodyIsOutcomeUnknown(t *testing.T) {
 func TestPreflightReadFailureIsNotOutcomeUnknown(t *testing.T) {
 	f := newFixture("<p>Alice Example</p>")
 	f.transport.failurePath = "/settings/sendAs"
-	_, err := send(testContext(t, 3), f, identity(), SendInput{EmailRequest: validRequest()})
+	_, err := send(testContext(t, 4), f, identity(), SendInput{EmailRequest: validRequest()})
 	requireSafeError(t, err, mcpcontract.UpstreamFailure)
 
 	if len(f.transport.paths) != 2 || !strings.HasSuffix(f.transport.paths[0], "/settings/sendAs") {
@@ -348,7 +360,7 @@ func TestStaleSignatureDigestRejectsWriteBeforeMutation(t *testing.T) {
 	f.transport.signature = "<p>New Alice</p>"
 	f.transport.customAlias = true
 	f.transport.verificationStatus = "accepted"
-	_, err = send(testContext(t, 3), f, identity(), SendInput{
+	_, err = send(testContext(t, 4), f, identity(), SendInput{
 		EmailRequest:          validRequest(),
 		ExpectedContentDigest: prepared.Data.ContentDigest,
 	})
@@ -513,7 +525,7 @@ func TestFormattedPrepareToWriteAdapters(t *testing.T) {
 			if write == "draft" {
 				_, err = draft(testContext(t, 2), f, identity(), DraftInput{EmailRequest: in, ExpectedContentDigest: preview.Data.ContentDigest})
 			} else {
-				_, err = send(testContext(t, 3), f, identity(), SendInput{EmailRequest: in, ExpectedContentDigest: preview.Data.ContentDigest})
+				_, err = send(testContext(t, 4), f, identity(), SendInput{EmailRequest: in, ExpectedContentDigest: preview.Data.ContentDigest})
 			}
 
 			if err != nil {
@@ -524,7 +536,7 @@ func TestFormattedPrepareToWriteAdapters(t *testing.T) {
 			wantPath := "/gmail/v1/users/me/drafts"
 
 			if write == "send" {
-				wantCalls++
+				wantCalls += 2
 				wantPath = "/gmail/v1/users/me/messages/send"
 			}
 
@@ -602,7 +614,7 @@ func TestPaddedFormatDigestRejectsChangedHTML(t *testing.T) {
 		t.Fatal(err)
 	}
 	in.Content.HTML = "<p>B</p>"
-	_, err = send(testContext(t, 3), f, identity(), SendInput{EmailRequest: in, ExpectedContentDigest: preview.Data.ContentDigest})
+	_, err = send(testContext(t, 4), f, identity(), SendInput{EmailRequest: in, ExpectedContentDigest: preview.Data.ContentDigest})
 	requireSafeError(t, err, mcpcontract.InvalidInput)
 
 	if len(f.transport.paths) != 2 || len(f.transport.writeBody) != 0 {
@@ -643,7 +655,7 @@ func TestPlainWithHTMLSignatureKeepsHTMLFromPrepareToSend(t *testing.T) {
 		t.Fatalf("prepare: %v", err)
 	}
 
-	if _, err = send(testContext(t, 3), f, identity(), SendInput{EmailRequest: in, ExpectedContentDigest: preview.Data.ContentDigest}); err != nil {
+	if _, err = send(testContext(t, 4), f, identity(), SendInput{EmailRequest: in, ExpectedContentDigest: preview.Data.ContentDigest}); err != nil {
 		t.Fatalf("send: %v", err)
 	}
 

@@ -13,7 +13,7 @@ Current capabilities of the native Google MCP server (`gog-mcp`). This section d
 
 ### Tools and discovery
 
-- `mail_compose_send` now checks Sent for matching subjects and recent recipients, stops on incomplete reads and records explicit approval references for named matches (Robben-Media/charlie-hermes#88).
+- `mail_compose_send` and `mail_draft_send` now check only outside recipients for recent mail and same-subject Sent history, exempt older same-thread mail preceding a reply source from subject matching, stop on incomplete reads and record explicit approval references for named matches (Robben-Media/charlie-hermes#88).
 
 - Curated read-only operations for Gmail (search, message, thread), Drive (search, metadata), Google Docs (bounded text extraction), Calendar (lists, events, free/busy), GA4 (properties, metadata, reports), Search Console (sites, queries), and Sheets (metadata, range reads). All are `SafeRead`.
 - `tagmanager_publish_version` publishes one exact, reviewed Tag Manager version and names the version it replaced. It refuses when another version than the expected one is live. It needs its own grant and the `tagmanager.publish` scope. Refs #274.

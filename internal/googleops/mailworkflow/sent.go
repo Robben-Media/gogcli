@@ -11,8 +11,10 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"golang.org/x/net/html/charset"
@@ -22,7 +24,10 @@ import (
 	"github.com/steipete/gogcli/internal/mcpcontract"
 )
 
-const maxReportedMatches = 10
+const (
+	maxReportedMatches = 10
+	messagesURL        = "https://gmail.googleapis.com/gmail/v1/users/me/messages"
+)
 
 var (
 	subjectPrefix = regexp.MustCompile(`(?i)^(?:(?:re|fw|fwd)\s*:\s*)+`)
@@ -37,15 +42,134 @@ func checkFailed() error {
 	return &mcpcontract.Error{Category: mcpcontract.PreconditionFailed, Message: "Sent check failed or incomplete. Nothing sent. Safe to retry the check before sending."}
 }
 
+func sentBudgetExceeded() error {
+	return &mcpcontract.Error{Category: mcpcontract.BudgetExhausted, Message: "Sent search exceeds the read budget. Nothing sent. Safe to retry with enough budget."}
+}
+
+// Only words go inside Gmail's quoted phrase. Compare the original decoded
+// subjects locally so that losing punctuation cannot turn a hit into a match.
+func searchableTopic(subject string) string {
+	return strings.Join(strings.FieldsFunc(topic(subject), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsNumber(r) && !unicode.IsMark(r)
+	}), " ")
+}
+
+func sentCandidates(ctx context.Context, client *http.Client, recipients, phrase string, cutoff time.Time) ([]string, error) {
+	// Gmail's after: is exclusive and expressed in whole seconds. Overlap
+	// the cutoff and apply the exact test to each message's internalDate.
+	queries := []string{recipients + " after:" + strconv.FormatInt(cutoff.Add(-time.Hour).Unix(), 10)}
+	if phrase != "" {
+		queries = append(queries, recipients+` subject:"`+phrase+`"`)
+	}
+
+	if requireBudget(ctx, int64(len(queries))+1) != nil {
+		return nil, sentBudgetExceeded()
+	}
+	seen := make(map[string]bool)
+	var ids []string
+
+	for _, q := range queries {
+		query := url.Values{"labelIds": {"SENT"}, "includeSpamTrash": {"true"}, "maxResults": {"256"}, "q": {q}}
+
+		var page struct {
+			Messages           []*gmailapi.Message
+			NextPageToken      string
+			ResultSizeEstimate *int64
+		}
+		if !readMetadata(ctx, client, messagesURL+"?"+query.Encode(), &page) {
+			return nil, checkFailed()
+		}
+
+		if page.NextPageToken != "" || len(page.Messages) > 256 {
+			return nil, sentBudgetExceeded()
+		}
+
+		if page.Messages == nil && (page.ResultSizeEstimate == nil || *page.ResultSizeEstimate != 0) {
+			return nil, checkFailed()
+		}
+
+		for _, ref := range page.Messages {
+			if ref == nil || !sentID.MatchString(ref.Id) {
+				return nil, checkFailed()
+			}
+
+			if !seen[ref.Id] {
+				seen[ref.Id] = true
+				ids = append(ids, ref.Id)
+			}
+		}
+	}
+	// Reserve the final write as well as a metadata read per unique ID.
+	if requireBudget(ctx, int64(len(ids))+1) != nil {
+		return nil, sentBudgetExceeded()
+	}
+
+	return ids, nil
+}
+
+// Only a verified source can exempt older messages in its own thread.
+// A missing date or thread ID grants no exception.
+type replySource struct {
+	threadID string
+	received int64
+}
+
+func mailDomain(address string) string {
+	if i := strings.LastIndexByte(address, '@'); i > 0 {
+		return strings.ToLower(address[i+1:])
+	}
+
+	return ""
+}
+
+// A shared suffix alone does not establish an organization. The existing
+// OpenID connection identifies Workspace accounts by their hosted domain.
+// A public mailbox or unrelated sendAs alias gets no domain exemption.
+func internalDomain(ctx context.Context, client *http.Client, account mcpcontract.Identity, sender string, recipients []mailcompose.Address) (string, error) {
+	domain := mailDomain(sender)
+	if domain == "" || account.Subject == "" || domain == "gmail.com" || domain == "googlemail.com" {
+		return "", nil
+	}
+
+	for _, addr := range recipients {
+		if strings.EqualFold(addr.Email, account.Email) || mailDomain(addr.Email) != domain {
+			continue
+		}
+
+		if requireBudget(ctx, 2) != nil {
+			return "", sentBudgetExceeded()
+		}
+
+		var info struct {
+			Subject      string `json:"sub"`
+			HostedDomain string `json:"hd"`
+		}
+		if !readMetadata(ctx, client, "https://openidconnect.googleapis.com/v1/userinfo", &info) || info.Subject != account.Subject {
+			return "", checkFailed()
+		}
+
+		if strings.EqualFold(info.HostedDomain, domain) {
+			return domain, nil
+		}
+
+		break
+	}
+
+	return "", nil
+}
+
 // checkSent takes parsed envelope recipients, independent of how the MIME was
 // produced. Use the selected account's non-replaying client for every request.
-func checkSent(ctx context.Context, client *http.Client, own, subject string, recipients []mailcompose.Address, approval *SentApproval) ([]string, error) {
+func checkSent(ctx context.Context, client *http.Client, account mcpcontract.Identity, sender, subject string, recipients []mailcompose.Address, reply func() (replySource, error), approval *SentApproval) ([]string, error) {
+	domain, err := internalDomain(ctx, client, account, sender, recipients)
+	if err != nil {
+		return nil, err
+	}
 	wanted := make(map[string]bool)
 
-	terms := make([]string, 0, 3*len(recipients))
 	for _, addr := range recipients {
 		email := strings.ToLower(addr.Email)
-		if strings.EqualFold(email, own) || wanted[email] {
+		if strings.EqualFold(email, account.Email) {
 			continue
 		}
 
@@ -53,65 +177,61 @@ func checkSent(ctx context.Context, client *http.Client, own, subject string, re
 			return nil, checkFailed()
 		}
 
-		wanted[email] = true
+		if domain == "" || mailDomain(email) != domain {
+			wanted[email] = true
+		}
+	}
+
+	if len(wanted) == 0 {
+		return nil, nil
+	}
+
+	// An internal-only draft also needs no thread read for the Sent check.
+	source, err := reply()
+	if err != nil {
+		return nil, err
+	}
+	cutoff := now().Add(-48 * time.Hour)
+
+	terms := make([]string, 0, 3*len(wanted))
+	for email := range wanted {
 		for _, field := range []string{"to", "cc", "bcc"} {
 			terms = append(terms, field+`:"`+email+`"`)
 		}
 	}
+	phrase := searchableTopic(subject)
 
-	if len(terms) == 0 {
-		return nil, nil
-	}
-
-	// Reserve the final write. A distinct list and metadata budget is needed
-	// because messages.list returns IDs, not headers.
-	if requireBudget(ctx, 2) != nil {
-		return nil, checkFailed()
-	}
-	query := url.Values{
-		"labelIds": {"SENT"}, "includeSpamTrash": {"true"}, "maxResults": {"256"},
-		"q": {"{" + strings.Join(terms, " ") + "}"},
+	ids, err := sentCandidates(ctx, client, "{"+strings.Join(terms, " ")+"}", phrase, cutoff)
+	if err != nil {
+		return nil, err
 	}
 
-	var page struct {
-		Messages           []*gmailapi.Message
-		NextPageToken      string
-		ResultSizeEstimate *int64
-	}
-	if !readSent(ctx, client, "", query, &page) || page.NextPageToken != "" || len(page.Messages) > 256 ||
-		(len(page.Messages) == 0 && page.ResultSizeEstimate == nil) ||
-		(page.ResultSizeEstimate != nil && (*page.ResultSizeEstimate < 0 || *page.ResultSizeEstimate > int64(len(page.Messages)))) ||
-		requireBudget(ctx, int64(len(page.Messages))+1) != nil {
-		return nil, checkFailed()
+	if phrase == "" {
+		subject = ""
 	}
 
-	cutoff := now().Add(-48 * time.Hour)
-	seen := make(map[string]bool)
-	var matches, covered []string
+	var matches, uncovered, covered []string
 	fields := url.Values{
 		"format": {"metadata"}, "metadataHeaders": {"To", "Cc", "Bcc", "Subject"},
-		"fields": {"id,internalDate,payload/headers"},
+		"fields": {"id,threadId,internalDate,payload/headers"},
 	}
 
-	for _, ref := range page.Messages {
-		if ref == nil || !sentID.MatchString(ref.Id) || seen[ref.Id] {
-			return nil, checkFailed()
-		}
-		seen[ref.Id] = true
+	for _, id := range ids {
 		var msg gmailapi.Message
 
-		if !readSent(ctx, client, "/"+ref.Id, fields, &msg) || msg.Id != ref.Id {
+		if !readMetadata(ctx, client, messagesURL+"/"+id+"?"+fields.Encode(), &msg) || msg.Id != id {
 			return nil, checkFailed()
 		}
 
-		match, err := sentMatch(&msg, wanted, subject, cutoff)
+		match, err := sentMatch(&msg, wanted, subject, cutoff, source)
 		if err != nil {
 			return nil, err
 		}
 
-		if match != "" && approval != nil && slices.Contains(approval.MessageIDs, ref.Id) {
-			covered = append(covered, ref.Id)
+		if match != "" && approval != nil && slices.Contains(approval.MessageIDs, id) {
+			covered = append(covered, id)
 		} else if match != "" {
+			uncovered = append(uncovered, id)
 			matches = append(matches, match)
 		}
 	}
@@ -121,18 +241,18 @@ func checkSent(ctx context.Context, client *http.Client, own, subject string, re
 	}
 
 	if len(matches) > maxReportedMatches {
-		matches = append(matches[:maxReportedMatches], fmt.Sprintf("%d more matches omitted", len(matches)-maxReportedMatches))
+		matches = append(matches[:maxReportedMatches], fmt.Sprintf("%d more matches omitted from the summary", len(matches)-maxReportedMatches))
 	}
 
-	return nil, &mcpcontract.Error{Category: mcpcontract.PreconditionFailed, Message: "Nothing sent. Review these uncovered Sent matches before using sent_approval: " + strings.Join(matches, "; ")}
+	return nil, &mcpcontract.Error{Category: mcpcontract.PreconditionFailed, SentMatchIDs: uncovered, Message: "Nothing sent. Review these uncovered Sent matches before using sent_approval: " + strings.Join(matches, "; ")}
 }
 
 // Decode a bounded, complete response. The generated list type cannot
 // distinguish a missing resultSizeEstimate from a genuine empty mailbox.
-func readSent(ctx context.Context, client *http.Client, path string, query url.Values, dst any) bool {
+func readMetadata(ctx context.Context, client *http.Client, endpoint string, dst any) bool {
 	const maxBytes = 1 << 20
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://gmail.googleapis.com/gmail/v1/users/me/messages"+path+"?"+query.Encode(), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return false
 	}
@@ -151,7 +271,7 @@ func readSent(ctx context.Context, client *http.Client, path string, query url.V
 	return err == nil && len(data) <= maxBytes && utf8.Valid(data) && json.Unmarshal(data, dst) == nil
 }
 
-func sentMatch(msg *gmailapi.Message, wanted map[string]bool, subject string, cutoff time.Time) (string, error) {
+func sentMatch(msg *gmailapi.Message, wanted map[string]bool, subject string, cutoff time.Time, source replySource) (string, error) {
 	if msg.InternalDate <= 0 || msg.Payload == nil {
 		return "", checkFailed()
 	}
@@ -168,7 +288,7 @@ func sentMatch(msg *gmailapi.Message, wanted map[string]bool, subject string, cu
 		switch strings.ToLower(h.Name) {
 		case "subject":
 			decoded, err := decoder.DecodeHeader(h.Value)
-			if hasSubject || err != nil || blank(decoded) {
+			if hasSubject || err != nil {
 				return "", checkFailed()
 			}
 			prior, hasSubject = decoded, true
@@ -185,7 +305,7 @@ func sentMatch(msg *gmailapi.Message, wanted map[string]bool, subject string, cu
 		}
 	}
 
-	if !hasRecipient || !hasSubject {
+	if !hasRecipient {
 		return "", checkFailed()
 	}
 
@@ -195,7 +315,9 @@ func sentMatch(msg *gmailapi.Message, wanted map[string]bool, subject string, cu
 	at := time.UnixMilli(msg.InternalDate).UTC()
 
 	var rules []string
-	if strings.EqualFold(topic(prior), topic(subject)) {
+
+	earlierReply := source.threadID != "" && msg.ThreadId == source.threadID && msg.InternalDate < source.received
+	if !earlierReply && subject != "" && strings.EqualFold(topic(prior), topic(subject)) {
 		rules = append(rules, "same subject")
 	}
 
