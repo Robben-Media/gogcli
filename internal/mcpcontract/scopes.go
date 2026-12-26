@@ -30,6 +30,7 @@ var readScopeAlternatives = map[string][]string{
 	CalendarReadScope:      {"https://www.googleapis.com/auth/calendar"},
 	AnalyticsReadScope:     {"https://www.googleapis.com/auth/analytics"},
 	SearchConsoleReadScope: {"https://www.googleapis.com/auth/webmasters"},
+	TagManagerReadScope:    {TagManagerEditScope},
 }
 
 // ScopesSatisfied checks all required scopes for curated workflows, or one
