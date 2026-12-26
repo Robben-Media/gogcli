@@ -29,6 +29,7 @@ import (
 	"github.com/steipete/gogcli/internal/googleops/drive"
 	"github.com/steipete/gogcli/internal/googleops/mailworkflow"
 	"github.com/steipete/gogcli/internal/googleops/media"
+	"github.com/steipete/gogcli/internal/googleops/tagmanager"
 	"github.com/steipete/gogcli/internal/mcpcontract"
 	"github.com/steipete/gogcli/internal/mcpserver"
 	"github.com/steipete/gogcli/internal/mediaartifact"
@@ -476,6 +477,7 @@ func configuredOperationsWithMedia(flags cli, provider mcpcontract.ClientProvide
 	if flags.APICatalog {
 		operations = append(operations, businessprofile.Operations(provider)...)
 		operations = append(operations, drive.ShareOperations(provider)...)
+		operations = append(operations, tagmanager.Operations(provider)...)
 		operations = append(operations, media.OperationsWithArtifacts(provider, artifacts)...)
 		operations = append(operations, authoring.Operations(provider)...)
 		operations = append(operations, mailworkflow.Operations(provider)...)

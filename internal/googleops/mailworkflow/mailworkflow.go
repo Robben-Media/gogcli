@@ -143,6 +143,12 @@ func Operations(provider mcpcontract.ClientProvider) []mcpcontract.Operation {
 		mcpcontract.NewOperation("mail_compose_send", validateSend, func(ctx context.Context, id mcpcontract.Identity, in SendInput) (mcpcontract.Result[SentData], error) {
 			return send(ctx, provider, id, in)
 		}),
+		mcpcontract.NewOperation(draftReviewOperation, validateDraftReview, func(ctx context.Context, id mcpcontract.Identity, in DraftReviewInput) (mcpcontract.Result[DraftReview], error) {
+			return reviewStoredDraft(ctx, provider, id, in)
+		}),
+		mcpcontract.NewOperation(draftSendOperation, validateDraftSend, func(ctx context.Context, id mcpcontract.Identity, in DraftSendInput) (mcpcontract.Result[DraftSentData], error) {
+			return sendStoredDraft(ctx, provider, id, in)
+		}),
 	}
 }
 
