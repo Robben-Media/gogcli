@@ -1,20 +1,19 @@
 package mailworkflow
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
-	"maps"
-	"net/mail"
-	"slices"
+	"log/slog"
+	"regexp"
 	"strings"
 
 	gmailapi "google.golang.org/api/gmail/v1"
 
 	native "github.com/steipete/gogcli/internal/googleapi"
+	"github.com/steipete/gogcli/internal/mailcompose"
 	"github.com/steipete/gogcli/internal/mcpcontract"
 )
 
@@ -22,6 +21,9 @@ const (
 	draftReviewOperation = "mail_draft_review"
 	draftSendOperation   = "mail_draft_send"
 )
+
+// The approval ID goes to the log, so its form leaves no room for an address or text.
+var approvalIDPattern = regexp.MustCompile(`^[A-Za-z0-9:._-]{8,200}$`)
 
 type DraftReviewInput struct {
 	mcpcontract.Selection
@@ -31,7 +33,7 @@ type DraftReviewInput struct {
 type DraftSendInput struct {
 	mcpcontract.Selection
 	DraftID               string `json:"draft_id"`
-	ApprovalID            string `json:"approval_id" jsonschema:"ID of the message or record in which a person approved this draft; required. It is returned with the result for later comparison; the server cannot verify it"`
+	ApprovalID            string `json:"approval_id" jsonschema:"ID of the message or record in which a person approved this draft; required. 8 to 200 letters, digits or : . _ - without spaces. It is logged and returned for later comparison; the server cannot verify it"`
 	ExpectedContentDigest string `json:"expected_content_digest" jsonschema:"content_digest that mail_draft_review returned for the approved draft; required. It ties the send to that content and is never proof of approval"`
 }
 
@@ -42,13 +44,14 @@ type DraftReview struct {
 	MessageID     string `json:"message_id" jsonschema:"Read the body with gmail_get_message; every draft edit gets a new message ID"`
 	ThreadID      string `json:"thread_id,omitempty"`
 	ContentDigest string `json:"content_digest" jsonschema:"Covers the complete MIME message, attachments included, and its thread"`
-	From          string `json:"from,omitempty"`
-	To            string `json:"to,omitempty"`
-	Cc            string `json:"cc,omitempty"`
-	Bcc           string `json:"bcc,omitempty"`
-	ReplyTo       string `json:"reply_to,omitempty" jsonschema:"Where answers go when it differs from the sender"`
 	Subject       string `json:"subject,omitempty"`
 	RawSize       int    `json:"raw_size"`
+
+	From    []mailcompose.Address `json:"from"`
+	To      []mailcompose.Address `json:"to"`
+	Cc      []mailcompose.Address `json:"cc"`
+	Bcc     []mailcompose.Address `json:"bcc"`
+	ReplyTo []mailcompose.Address `json:"reply_to" jsonschema:"Where answers go when it differs from the sender"`
 
 	OtherHeaders []DraftHeader     `json:"other_headers" jsonschema:"Every header not shown above, such as Sender, In-Reply-To and References"`
 	Bodies       []DraftBody       `json:"bodies" jsonschema:"Every text part in full. Plain text and HTML can differ, and recipients usually see the HTML"`
@@ -82,6 +85,7 @@ type DraftSentData struct {
 type storedDraft struct {
 	message *gmailapi.Message
 	mime    []byte
+	content draftContent
 	digest  string
 }
 
@@ -91,51 +95,31 @@ func reviewStoredDraft(ctx context.Context, provider mcpcontract.ClientProvider,
 		return mcpcontract.Result[DraftReview]{}, err
 	}
 
-	parsed, err := mail.ReadMessage(bytes.NewReader(stored.mime))
-	if err != nil {
-		return mcpcontract.Result[DraftReview]{}, invalid("draft is not a readable email message")
-	}
+	content := stored.content
 
-	parts, err := readDraftParts(parsed)
-	if err != nil {
-		return mcpcontract.Result[DraftReview]{}, invalid("draft text or attachments cannot be shown in full, so it cannot be reviewed here")
-	}
-
-	// Each header taken here is shown under its own name; the rest is listed.
-	field := func(name string) string {
-		values := parsed.Header[name]
-		delete(parsed.Header, name)
-
-		return decodeHeader(strings.Join(values, ", "))
-	}
-
-	review := DraftReview{
+	return mcpcontract.NewResult(id, DraftReview{
 		DraftID:       in.DraftID,
 		MessageID:     stored.message.Id,
 		ThreadID:      stored.message.ThreadId,
 		ContentDigest: stored.digest,
-		From:          field("From"),
-		To:            field("To"),
-		Cc:            field("Cc"),
-		Bcc:           field("Bcc"),
-		ReplyTo:       field("Reply-To"),
-		Subject:       field("Subject"),
+		Subject:       content.subject,
 		RawSize:       len(stored.mime),
-		OtherHeaders:  []DraftHeader{},
-		Bodies:        parts.bodies,
-		Attachments:   parts.attachments,
-	}
-
-	for _, name := range slices.Sorted(maps.Keys(parsed.Header)) {
-		for _, value := range parsed.Header[name] {
-			review.OtherHeaders = append(review.OtherHeaders, DraftHeader{Name: name, Value: decodeHeader(value)})
-		}
-	}
-
-	return mcpcontract.NewResult(id, review), nil
+		From:          content.addresses["From"],
+		To:            content.addresses["To"],
+		Cc:            content.addresses["Cc"],
+		Bcc:           content.addresses["Bcc"],
+		ReplyTo:       content.addresses["Reply-To"],
+		OtherHeaders:  content.headers,
+		Bodies:        content.bodies,
+		Attachments:   content.attachments,
+	}), nil
 }
 
 func sendStoredDraft(ctx context.Context, provider mcpcontract.ClientProvider, id mcpcontract.Identity, in DraftSendInput) (mcpcontract.Result[DraftSentData], error) {
+	// Written before anything can go out, so a lost answer leaves a trace.
+	record := slog.Group("", "approval_id", in.ApprovalID, "draft_id", in.DraftID, "content_digest", strings.ToLower(in.ExpectedContentDigest))
+	mcpcontract.Audit(ctx, "mail draft send requested", record)
+
 	if err := requireBudget(ctx, 2); err != nil {
 		return mcpcontract.Result[DraftSentData]{}, notSent(err)
 	}
@@ -174,6 +158,8 @@ func sendStoredDraft(ctx context.Context, provider mcpcontract.ClientProvider, i
 	if sent == nil || blank(sent.Id) {
 		return mcpcontract.Result[DraftSentData]{}, outcomeUnknown("Google returned no message ID; reconcile before repeating")
 	}
+
+	mcpcontract.Audit(ctx, "mail draft sent", record, slog.String("message_id", sent.Id))
 
 	return mcpcontract.NewResult(id, DraftSentData{
 		DraftID:       in.DraftID,
@@ -224,10 +210,19 @@ func loadDraft(ctx context.Context, provider mcpcontract.ClientProvider, id mcpc
 		return storedDraft{}, &mcpcontract.Error{Category: mcpcontract.UpstreamFailure, Message: "Google returned unreadable draft content"}
 	}
 
-	hash := sha256.New()
-	writeHash(hash, "draft", draft.Message.ThreadId, string(mimeBytes))
+	content, err := parseDraft(mimeBytes)
+	if err != nil {
+		return storedDraft{}, err
+	}
 
-	return storedDraft{message: draft.Message, mime: mimeBytes, digest: hex.EncodeToString(hash.Sum(nil))}, nil
+	return storedDraft{message: draft.Message, mime: mimeBytes, content: content, digest: draftDigest(draft.Message.ThreadId, mimeBytes)}, nil
+}
+
+func draftDigest(threadID string, content []byte) string {
+	hash := sha256.New()
+	writeHash(hash, "draft", threadID, string(content))
+
+	return hex.EncodeToString(hash.Sum(nil))
 }
 
 func validateDraftReview(in DraftReviewInput) error {
@@ -239,8 +234,8 @@ func validateDraftSend(in DraftSendInput) error {
 		return err
 	}
 
-	if err := validateID("approval_id", in.ApprovalID); err != nil {
-		return err
+	if !approvalIDPattern.MatchString(in.ApprovalID) {
+		return invalid("approval_id is required: 8 to 200 letters, digits or : . _ - without spaces")
 	}
 
 	if in.ExpectedContentDigest == "" {

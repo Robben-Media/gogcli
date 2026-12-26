@@ -1,6 +1,7 @@
 package mcpserver_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -288,6 +289,65 @@ func TestRuntimeLogsUpstreamCalls(t *testing.T) {
 
 	if calls != 1 {
 		t.Fatalf("upstream_calls=%d attrs=%v", calls, handler.attrs)
+	}
+}
+
+func TestAuditLineNamesTheCallAndSharesItsTraceID(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	var output bytes.Buffer
+
+	search := fakeSearch(&countingProvider{})
+	decode := search.Decode
+	search.Decode = func(raw json.RawMessage) (mcpcontract.Call, error) {
+		call, err := decode(raw)
+		run := call.Run
+		call.Run = func(ctx context.Context, id mcpcontract.Identity) (any, error) {
+			mcpcontract.Audit(ctx, "about to act", slog.String("approval_id", "approval-1"))
+			return run(ctx, id)
+		}
+
+		return call, err
+	}
+
+	cfg := fixtureConfig([]mcpcontract.Operation{search})
+	cfg.Logger = slog.New(slog.NewJSONHandler(&output, nil))
+
+	runtime, err := mcpserver.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	session := connectRuntime(t, ctx, runtime)
+	defer session.Close()
+
+	if _, err = session.CallTool(ctx, &mcp.CallToolParams{Name: "gmail_search", Arguments: map[string]any{"account_id": "work", "query": "from:client"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	entries := map[string]map[string]any{}
+
+	for line := range strings.Lines(output.String()) {
+		var entry map[string]any
+		if err = json.Unmarshal([]byte(line), &entry); err != nil {
+			t.Fatal(err)
+		}
+
+		entries[entry["msg"].(string)] = entry
+	}
+
+	audit, finish := entries["about to act"], entries["mcp tool ok"]
+	for _, key := range []string{"operation", "principal", "trace_id"} {
+		if audit[key] == nil || audit[key] != finish[key] {
+			t.Errorf("%s: audit = %v, finish = %v", key, audit[key], finish[key])
+		}
+	}
+
+	if audit["approval_id"] != "approval-1" {
+		t.Errorf("audit = %v", audit)
 	}
 }
 

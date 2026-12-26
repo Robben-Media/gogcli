@@ -1,17 +1,21 @@
 package mailworkflow
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	native "github.com/steipete/gogcli/internal/googleapi"
+	"github.com/steipete/gogcli/internal/mailcompose"
 	"github.com/steipete/gogcli/internal/mcpcontract"
 )
 
@@ -32,6 +36,7 @@ type draftMailbox struct {
 	sentThreads  []string
 	reads        int
 	readStatus   int
+	audit        *slog.Logger
 }
 
 func (m *draftMailbox) HTTPClient(_ context.Context, _ mcpcontract.Identity, opts mcpcontract.CallOptions) (*http.Client, error) {
@@ -118,10 +123,19 @@ func runDraftOperation(t *testing.T, mailbox *draftMailbox, name string, args ma
 			return nil, err //nolint:wrapcheck // Test helper returns the decoder error unchanged.
 		}
 
-		return call.Run(testContext(t, 8), identity()) //nolint:wrapcheck // Test helper returns the operation error unchanged.
+		return call.Run(mcpcontract.WithAudit(testContext(t, 8), mailbox.audit), identity()) //nolint:wrapcheck // Test helper returns the operation error unchanged.
 	}
 
 	return nil, invalid(name + " is not registered")
+}
+
+func addresses(emails ...string) []mailcompose.Address {
+	out := make([]mailcompose.Address, 0, len(emails))
+	for _, email := range emails {
+		out = append(out, mailcompose.Address{Email: email})
+	}
+
+	return out
 }
 
 func reviewDraft(t *testing.T, mailbox *draftMailbox) DraftReview {
@@ -145,8 +159,8 @@ func TestDraftSendDeliversTheReviewedDraftUnchanged(t *testing.T) {
 	mailbox := newDraftMailbox()
 
 	review := reviewDraft(t, mailbox)
-	if review.MessageID != "stored-1" || review.ThreadID != "thread-1" || review.To != "bob@example.com" || review.Cc != "carol@example.com" ||
-		review.Bcc != "dave@example.com" || review.Subject != "Café plan" || !strings.Contains(review.From, "alice@example.com") {
+	if review.MessageID != "stored-1" || review.ThreadID != "thread-1" || !slices.Equal(review.To, addresses("bob@example.com")) || !slices.Equal(review.Cc, addresses("carol@example.com")) ||
+		!slices.Equal(review.Bcc, addresses("dave@example.com")) || review.Subject != "Café plan" || !slices.Equal(review.From, []mailcompose.Address{{Name: "Alice", Email: "alice@example.com"}}) {
 		t.Fatalf("review = %#v", review)
 	}
 
@@ -226,7 +240,7 @@ func TestDraftSendRequiresAWellFormedDigestBeforeAnyRequest(t *testing.T) {
 func TestDraftSendRequiresAnApprovalIDBeforeAnyRequest(t *testing.T) {
 	t.Parallel()
 
-	for _, approval := range []string{"", "  "} {
+	for _, approval := range []string{"", "        ", "short", "yes, alice@example.com said so", "line\nbreak-id"} {
 		mailbox := newDraftMailbox()
 		args := sendDraftArgs(strings.Repeat("a", digestHexLength))
 		args["approval_id"] = approval
@@ -301,8 +315,8 @@ A second text part
 `, "\n", "\r\n")
 
 	review := reviewDraft(t, mailbox)
-	if review.ReplyTo != "elsewhere@example.com" {
-		t.Errorf("Reply-To = %q", review.ReplyTo)
+	if !slices.Equal(review.ReplyTo, addresses("elsewhere@example.com")) {
+		t.Errorf("Reply-To = %v", review.ReplyTo)
 	}
 
 	want := []DraftAttachment{
@@ -332,20 +346,190 @@ A second text part
 	}
 }
 
-func TestDraftReviewRefusesADraftThatCannotBeShownInFull(t *testing.T) {
+func TestDraftReviewKeepsNamesApartFromAddresses(t *testing.T) {
 	t.Parallel()
 
-	for _, raw := range []string{
-		"To: bob@example.com\r\nContent-Type: multipart/mixed\r\n\r\ntext\r\n",
-		"To: bob@example.com\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\ncut off",
-		"To: bob@example.com\r\nContent-Type: text/html; charset=unknown-charset\r\n\r\ntext\r\n",
-		"To: bob@example.com\r\nContent-Type: text/html; charset=utf-8\r\n\r\nbad \xff byte\r\n",
-		"To: bob@example.com\r\nContent-Transfer-Encoding: x-unknown\r\n\r\ntext\r\n",
-	} {
+	mailbox := newDraftMailbox()
+	mailbox.raw = "From: alice@example.com\r\nTo: \"carol@example.com, Dave\" <bob@example.com>\r\nSubject: Plan\r\n\r\ntext\r\n"
+
+	want := []mailcompose.Address{{Name: "carol@example.com, Dave", Email: "bob@example.com"}}
+	if review := reviewDraft(t, mailbox); !slices.Equal(review.To, want) {
+		t.Errorf("To = %#v", review.To)
+	}
+}
+
+// The first draft has the structure Gmail's own editor writes; the second is
+// made by mail_compose_draft.
+func TestDraftReviewAcceptsOrdinaryDrafts(t *testing.T) {
+	t.Parallel()
+
+	composed, err := mailcompose.Compose(mailcompose.Input{
+		From: "alice@example.com", To: []string{"bob@example.com"}, Subject: "Plan", Date: time.Unix(1, 0),
+		Content: mailcompose.Content{Format: mailcompose.FormatPlainWithHTML, Plain: "Hello"},
+		Attachments: []mailcompose.Attachment{
+			{Filename: "Résumé.pdf", ContentType: "application/pdf", Data: []byte("hello")},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gmailDraft := strings.ReplaceAll(`MIME-Version: 1.0
+Date: Sat, 26 Dec 2026 10:00:00 -0600
+Message-ID: <CAexample@mail.gmail.com>
+Subject: Plan
+From: Alice <alice@example.com>
+To: Bob <bob@example.com>
+Content-Type: multipart/mixed; boundary="000000000000aaaa0106"
+
+--000000000000aaaa0106
+Content-Type: multipart/alternative; boundary="000000000000bbbb0104"
+
+--000000000000bbbb0104
+Content-Type: text/plain; charset="UTF-8"
+
+Hello
+
+--000000000000bbbb0104
+Content-Type: text/html; charset="UTF-8"
+Content-Transfer-Encoding: quoted-printable
+
+<div dir=3D"ltr">Hello</div>
+
+--000000000000bbbb0104--
+--000000000000aaaa0106
+Content-Type: application/pdf; name="plan.pdf"
+Content-Disposition: attachment; filename="plan.pdf"
+Content-Transfer-Encoding: base64
+Content-ID: <f_example>
+X-Attachment-Id: f_example
+
+aGVsbG8=
+--000000000000aaaa0106--
+`, "\n", "\r\n")
+
+	for filename, raw := range map[string]string{"plan.pdf": gmailDraft, "Résumé.pdf": string(composed.Raw)} {
 		mailbox := newDraftMailbox()
 		mailbox.raw = raw
+		review := reviewDraft(t, mailbox)
+
+		if len(review.Bodies) != 2 || !strings.Contains(review.Bodies[0].Text, "Hello") || review.Bodies[1].ContentType != "text/html" {
+			t.Errorf("%s: bodies = %#v", filename, review.Bodies)
+		}
+
+		if want := []DraftAttachment{{Filename: filename, ContentType: "application/pdf", SizeBytes: 5}}; !slices.Equal(review.Attachments, want) {
+			t.Errorf("%s: attachments = %#v", filename, review.Attachments)
+		}
+
+		if _, err := runDraftOperation(t, mailbox, "mail_draft_send", sendDraftArgs(review.ContentDigest)); err != nil || mailbox.sent[0] != raw {
+			t.Errorf("%s: send: %v", filename, err)
+		}
+	}
+}
+
+func TestDraftThatCannotBeShownInFullIsNeitherReviewedNorSent(t *testing.T) {
+	t.Parallel()
+
+	const (
+		mixed = "Content-Type: multipart/mixed; boundary=b\r\n\r\n"
+		text  = "--b\r\nContent-Type: text/plain\r\n\r\nHello\r\n"
+		end   = "--b--\r\n"
+	)
+
+	part := func(header string) string { return mixed + text + "--b\r\n" + header + "\r\n\r\ndata\r\n" + end }
+
+	for name, tc := range map[string]struct{ raw, reason string }{
+		"no boundary":              {"Content-Type: multipart/mixed\r\n\r\n" + text + end, "no boundary"},
+		"boundary never appears":   {mixed + "Hidden text\r\n", "outside its parts"},
+		"nothing after the header": {mixed, "cut off"},
+		"no closing boundary":      {mixed + text, "cut off"},
+		"no parts":                 {mixed + end, "unclear"},
+		"longer boundary":          {mixed + text + "--bc\r\n" + end, "unclear"},
+		"encoded group":            {"Content-Transfer-Encoding: base64\r\n" + mixed + text + end, "transfer encoding"},
+		"text before":              {mixed + "Hidden\r\n" + text + end, "outside its parts"},
+		"text after":               {mixed + text + end + "Hidden\r\n", "outside its parts"},
+		"second end":               {mixed + text + end + text + end, "unclear"},
+		"nested message":           {part("Content-Type: message/rfc822"), "another message"},
+		"nested message at top":    {"Content-Type: message/rfc822\r\n\r\nTo: x@example.com\r\n\r\nHidden", "another message"},
+		"nameless text attachment": {part("Content-Type: text/plain\r\nContent-Disposition: attachment"), "no file name"},
+		"two types":                {part("Content-Type: text/plain\r\nContent-Type: text/html"), "more than one Content-Type"},
+		"two types at top":         {"Content-Type: text/plain\r\nContent-Type: text/html\r\n\r\nHello", "more than one Content-Type"},
+		"two dispositions":         {part("Content-Disposition: inline\r\nContent-Disposition: attachment"), "more than one Content-Disposition"},
+		"two encodings":            {part("Content-Transfer-Encoding: 7bit\r\nContent-Transfer-Encoding: base64"), "more than one Content-Transfer-Encoding"},
+		"two recipients headers":   {"To: carol@example.com\r\n\r\nHello", "more than one To"},
+		"space in header name":     {part("Content-Type : text/html"), "not readable"},
+		"two file names":           {part("Content-Type: application/pdf; name=a.pdf\r\nContent-Disposition: attachment; filename=b.exe"), "two file names"},
+		"two encoded file names":   {part("Content-Disposition: attachment; filename=a.pdf; filename*=UTF-8''b.exe"), "two file names"},
+		"two names, other order":   {part("Content-Disposition: attachment; filename*=UTF-8''b.exe; filename=a.pdf"), "two file names"},
+		"direction character":      {part("Content-Type: application/pdf\r\nContent-Disposition: attachment; filename*=UTF-8''a%E2%80%AEfdp.exe"), "direction characters"},
+		"control character":        {part("Content-Type: application/pdf\r\nContent-Disposition: attachment; filename*=UTF-8''a%0Ab.pdf"), "direction characters"},
+		"unknown character set":    {"Content-Type: text/html; charset=unknown-charset\r\n\r\nHello", "character set"},
+		"broken character":         {"Content-Type: text/html; charset=utf-8\r\n\r\nbad \xff byte", "cannot be decoded"},
+		"unknown encoding":         {"Content-Transfer-Encoding: x-unknown\r\n\r\nHello", "unknown transfer encoding"},
+		"broken base64":            {"Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=aGVs!", "cannot be decoded"},
+		"lone carriage return":     {"\r\nHello\rHidden", "control characters"},
+		"unreadable address":       {"Cc: not an address\r\n\r\nHello", "address is not readable"},
+	} {
+		mailbox := newDraftMailbox()
+		mailbox.raw = "To: bob@example.com\r\n" + tc.raw
+
 		_, err := runDraftOperation(t, mailbox, "mail_draft_review", map[string]string{"account_id": "account-1", "draft_id": "draft-1"})
+		if err == nil || !strings.Contains(err.Error(), tc.reason) {
+			t.Errorf("%s: review: err = %v, want %q", name, err, tc.reason)
+			continue
+		}
+
 		requireSafeError(t, err, mcpcontract.InvalidInput)
+
+		if _, err = runDraftOperation(t, mailbox, "mail_draft_send", sendDraftArgs(draftDigest("thread-1", []byte(mailbox.raw)))); err == nil || len(mailbox.sent) != 0 {
+			t.Errorf("%s: send: err = %v, sent = %d", name, err, len(mailbox.sent))
+		}
+	}
+}
+
+func TestDraftSendLeavesATraceBeforeAndAfter(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		status int
+		digest string
+		want   []string
+	}{
+		"sent":    {want: []string{"mail draft send requested", "mail draft sent"}},
+		"unclear": {status: http.StatusBadGateway, want: []string{"mail draft send requested"}},
+		"changed": {digest: strings.Repeat("a", digestHexLength), want: []string{"mail draft send requested"}},
+	} {
+		mailbox := newDraftMailbox()
+		digest := reviewDraft(t, mailbox).ContentDigest
+		mailbox.sendStatus = tc.status
+
+		if tc.digest != "" {
+			digest = tc.digest
+		}
+
+		var output bytes.Buffer
+
+		mailbox.audit = slog.New(slog.NewJSONHandler(&output, nil))
+		_, _ = runDraftOperation(t, mailbox, "mail_draft_send", sendDraftArgs(digest))
+
+		var messages []string
+
+		for line := range strings.Lines(output.String()) {
+			var entry map[string]string
+			if err := json.Unmarshal([]byte(line), &entry); err != nil {
+				t.Fatal(err)
+			}
+
+			messages = append(messages, entry["msg"])
+
+			if entry["approval_id"] != "approval-1" || entry["draft_id"] != "draft-1" || entry["content_digest"] != digest || (entry["message_id"] == "sent-1") != (entry["msg"] == "mail draft sent") {
+				t.Errorf("%s: %s", name, line)
+			}
+		}
+
+		if !slices.Equal(messages, tc.want) || strings.Contains(output.String(), "example.com") {
+			t.Errorf("%s: log = %s", name, output.String())
+		}
 	}
 }
 

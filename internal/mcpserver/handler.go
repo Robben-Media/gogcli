@@ -53,6 +53,8 @@ func (rt *Runtime) handlerFor(operation mcpcontract.Operation) mcp.ToolHandler {
 			return rt.finish(ctx, operation.Definition.Name, traceID, started, toolErrorResult(err)), nil
 		}
 
+		ctx = mcpcontract.WithAudit(ctx, rt.logger.With("operation", operation.Definition.Name, "principal", rt.principal.ID, "trace_id", traceID))
+
 		out, err := call.Run(ctx, identity)
 		if err != nil {
 			return rt.finish(ctx, operation.Definition.Name, traceID, started, toolErrorResult(err)), nil
