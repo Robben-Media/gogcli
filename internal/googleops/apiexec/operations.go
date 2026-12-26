@@ -25,7 +25,6 @@ const (
 	maxResponseBytes = 8 << 20
 	maxRequestBytes  = 8 << 20
 	schemeHTTPS      = "https"
-	keyEventDeleteID = "analyticsadmin.properties.keyEvents.delete"
 )
 
 func invalid(message string) error {
@@ -206,21 +205,29 @@ func (op *apiOperation) decode(raw json.RawMessage) (mcpcontract.Call, error) {
 }
 
 func (op *apiOperation) run(ctx context.Context, id mcpcontract.Identity, prepared preparedCall) (any, error) {
+	if op.method.ID == keyEventDeleteID {
+		return op.deleteKeyEvent(ctx, id, prepared)
+	}
+
+	return op.execute(ctx, id, prepared)
+}
+
+func (op *apiOperation) execute(ctx context.Context, id mcpcontract.Identity, prepared preparedCall) (mcpcontract.Result[json.RawMessage], error) {
 	if ctx == nil {
-		return nil, invalid("request context is required")
+		return mcpcontract.Result[json.RawMessage]{}, invalid("request context is required")
 	}
 
 	if err := ctx.Err(); err != nil {
-		return nil, publicError(err)
+		return mcpcontract.Result[json.RawMessage]{}, publicError(err)
 	}
 
 	if op.provider == nil {
-		return nil, invalid("client provider is required")
+		return mcpcontract.Result[json.RawMessage]{}, invalid("client provider is required")
 	}
 
 	target, err := buildRequestURL(op.method, prepared.path, prepared.query)
 	if err != nil {
-		return nil, err
+		return mcpcontract.Result[json.RawMessage]{}, err
 	}
 
 	var body io.Reader
@@ -230,7 +237,7 @@ func (op *apiOperation) run(ctx context.Context, id mcpcontract.Identity, prepar
 
 	req, err := http.NewRequestWithContext(ctx, op.method.HTTPMethod, target.String(), body)
 	if err != nil {
-		return nil, publicError(err)
+		return mcpcontract.Result[json.RawMessage]{}, publicError(err)
 	}
 
 	req.Header.Set("Accept", "application/json")
@@ -241,36 +248,20 @@ func (op *apiOperation) run(ctx context.Context, id mcpcontract.Identity, prepar
 
 	client, err := op.provider.HTTPClient(ctx, id, mcpcontract.CallOptions{Operation: op.def.Name, Retry: op.def.Retry})
 	if err != nil {
-		return nil, publicError(err)
+		return mcpcontract.Result[json.RawMessage]{}, publicError(err)
 	}
 
 	if client == nil {
-		return nil, invalid("client provider returned no HTTP client")
+		return mcpcontract.Result[json.RawMessage]{}, invalid("client provider returned no HTTP client")
 	}
 
 	resp, err := pinClient(client).Do(req)
 	if err != nil {
-		return nil, mapDoError(err, op.def.Retry)
+		return mcpcontract.Result[json.RawMessage]{}, mapDoError(err, op.def.Retry)
 	}
 	defer resp.Body.Close()
 
-	result, err := readResult(id, op.def.Retry, resp)
-	if err != nil {
-		return nil, err
-	}
-
-	// Google answers a key-event delete with an empty object, which does not say
-	// what changed.
-	if op.method.ID == keyEventDeleteID && string(result.Data) == "{}" {
-		deleted, marshalErr := json.Marshal(map[string]any{"name": prepared.path["name"], "deleted": true})
-		if marshalErr != nil {
-			return nil, writeUnknown()
-		}
-
-		result.Data = deleted
-	}
-
-	return result, nil
+	return readResult(id, op.def.Retry, resp)
 }
 
 func mapDoError(err error, retry mcpcontract.RetryClass) error {
