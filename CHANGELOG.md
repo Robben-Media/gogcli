@@ -14,10 +14,10 @@ Current capabilities of the native Google MCP server (`gog-mcp`). This section d
 ### Tools and discovery
 
 - Curated read-only operations for Gmail (search, message, thread), Drive (search, metadata), Google Docs (bounded text extraction), Calendar (lists, events, free/busy), GA4 (properties, metadata, reports), Search Console (sites, queries), and Sheets (metadata, range reads). All are `SafeRead`.
+- `tagmanager_publish_version` publishes one exact Tag Manager version and names the version that was live before, so it can be put back. It needs its own grant and the `tagmanager.publish` scope. Refs #274.
 - Compact discovery (`--discovery=compact`): `capabilities_search`, `capabilities_describe`, and `capabilities_execute` gateways, so clients discover granted operations on demand.
 - Extended API catalog (`--api-catalog`, requires compact discovery): 1,108 pinned Google discovery methods across 29 services executed as JSON REST, plus Business Profile account/location list reads and an exact `businessprofile_get_location` read. Business Profile has no write operation; `businessprofile.ForbiddenUpdateMask` rejects update masks that touch the business name, address or phone numbers, wildcards and empty masks, and any future write must call it. Catalog access follows the same grants as everything else; media upload/download transports are excluded.
 - Guided authoring workflows: formatted mail prepare/draft/send, and structured creation for Docs, Slides, and Sheets, each with explicit call caps.
-- `tagmanager_publish_version` publishes one exact Tag Manager version and names the version that was live before, so it can be put back. It needs its own grant and the `tagmanager.publish` scope. Refs #274.
 - Five read-only workflow recipe resources (`gog://workflows/v1/{mail,documents,calendar,reporting,sheets}`). Resources, not native MCP Skills.
 
 ### Media
