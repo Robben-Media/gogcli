@@ -7,7 +7,9 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
+	"maps"
 	"net/mail"
+	"slices"
 	"strings"
 
 	gmailapi "google.golang.org/api/gmail/v1"
@@ -29,6 +31,7 @@ type DraftReviewInput struct {
 type DraftSendInput struct {
 	mcpcontract.Selection
 	DraftID               string `json:"draft_id"`
+	ApprovalID            string `json:"approval_id" jsonschema:"ID of the message or record in which a person approved this draft; required. It is returned with the result for later comparison; the server cannot verify it"`
 	ExpectedContentDigest string `json:"expected_content_digest" jsonschema:"content_digest that mail_draft_review returned for the approved draft; required. It ties the send to that content and is never proof of approval"`
 }
 
@@ -47,7 +50,19 @@ type DraftReview struct {
 	Subject       string `json:"subject,omitempty"`
 	RawSize       int    `json:"raw_size"`
 
-	Attachments []DraftAttachment `json:"attachments" jsonschema:"Every part besides the first plain and the first HTML text, inline images included"`
+	OtherHeaders []DraftHeader     `json:"other_headers" jsonschema:"Every header not shown above, such as Sender, In-Reply-To and References"`
+	Bodies       []DraftBody       `json:"bodies" jsonschema:"Every text part in full. Plain text and HTML can differ, and recipients usually see the HTML"`
+	Attachments  []DraftAttachment `json:"attachments" jsonschema:"Every part that is not in bodies, inline images included, and every named text part"`
+}
+
+type DraftHeader struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+
+type DraftBody struct {
+	ContentType string `json:"content_type"`
+	Text        string `json:"text"`
 }
 
 type DraftAttachment struct {
@@ -61,6 +76,7 @@ type DraftSentData struct {
 	MessageID     string `json:"message_id"`
 	ThreadID      string `json:"thread_id,omitempty"`
 	ContentDigest string `json:"content_digest"`
+	ApprovalID    string `json:"approval_id"`
 }
 
 type storedDraft struct {
@@ -80,16 +96,20 @@ func reviewStoredDraft(ctx context.Context, provider mcpcontract.ClientProvider,
 		return mcpcontract.Result[DraftReview]{}, invalid("draft is not a readable email message")
 	}
 
-	attachments, err := draftAttachments(parsed)
+	parts, err := readDraftParts(parsed)
 	if err != nil {
-		return mcpcontract.Result[DraftReview]{}, invalid("draft attachments cannot be listed, so it cannot be reviewed here")
+		return mcpcontract.Result[DraftReview]{}, invalid("draft text or attachments cannot be shown in full, so it cannot be reviewed here")
 	}
 
+	// Each header taken here is shown under its own name; the rest is listed.
 	field := func(name string) string {
-		return decodeHeader(strings.Join(parsed.Header[name], ", "))
+		values := parsed.Header[name]
+		delete(parsed.Header, name)
+
+		return decodeHeader(strings.Join(values, ", "))
 	}
 
-	return mcpcontract.NewResult(id, DraftReview{
+	review := DraftReview{
 		DraftID:       in.DraftID,
 		MessageID:     stored.message.Id,
 		ThreadID:      stored.message.ThreadId,
@@ -101,8 +121,18 @@ func reviewStoredDraft(ctx context.Context, provider mcpcontract.ClientProvider,
 		ReplyTo:       field("Reply-To"),
 		Subject:       field("Subject"),
 		RawSize:       len(stored.mime),
-		Attachments:   attachments,
-	}), nil
+		OtherHeaders:  []DraftHeader{},
+		Bodies:        parts.bodies,
+		Attachments:   parts.attachments,
+	}
+
+	for _, name := range slices.Sorted(maps.Keys(parsed.Header)) {
+		for _, value := range parsed.Header[name] {
+			review.OtherHeaders = append(review.OtherHeaders, DraftHeader{Name: name, Value: decodeHeader(value)})
+		}
+	}
+
+	return mcpcontract.NewResult(id, review), nil
 }
 
 func sendStoredDraft(ctx context.Context, provider mcpcontract.ClientProvider, id mcpcontract.Identity, in DraftSendInput) (mcpcontract.Result[DraftSentData], error) {
@@ -131,11 +161,11 @@ func sendStoredDraft(ctx context.Context, provider mcpcontract.ClientProvider, i
 
 	// Sending by ID alone would deliver whatever the draft holds at that moment.
 	// Gmail sends the supplied MIME message instead, so an edit made after the
-	// digest check cannot go out.
+	// digest check cannot go out. Gmail then deletes the draft with that edit.
 	// https://developers.google.com/workspace/gmail/api/guides/drafts#send_drafts
 	sent, err := api.Users.Drafts.Send("me", &gmailapi.Draft{
 		Id:      in.DraftID,
-		Message: &gmailapi.Message{Raw: base64.URLEncoding.EncodeToString(stored.mime), ThreadId: stored.message.ThreadId},
+		Message: &gmailapi.Message{Raw: base64.RawURLEncoding.EncodeToString(stored.mime), ThreadId: stored.message.ThreadId},
 	}).Context(ctx).Do()
 	if err != nil {
 		return mcpcontract.Result[DraftSentData]{}, sendFailure(native.NativeWritePublicError(err))
@@ -150,6 +180,7 @@ func sendStoredDraft(ctx context.Context, provider mcpcontract.ClientProvider, i
 		MessageID:     sent.Id,
 		ThreadID:      sent.ThreadId,
 		ContentDigest: stored.digest,
+		ApprovalID:    in.ApprovalID,
 	}), nil
 }
 
@@ -205,6 +236,10 @@ func validateDraftReview(in DraftReviewInput) error {
 
 func validateDraftSend(in DraftSendInput) error {
 	if err := validateID("draft_id", in.DraftID); err != nil {
+		return err
+	}
+
+	if err := validateID("approval_id", in.ApprovalID); err != nil {
 		return err
 	}
 

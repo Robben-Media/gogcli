@@ -72,7 +72,7 @@ func (m *draftMailbox) RoundTrip(request *http.Request) (*http.Response, error) 
 		delivered := m.raw
 
 		if payload.Message.Raw != "" {
-			decoded, err := base64.URLEncoding.DecodeString(payload.Message.Raw)
+			decoded, err := base64.RawURLEncoding.DecodeString(payload.Message.Raw)
 			if err != nil {
 				return nil, fmt.Errorf("decode raw: %w", err)
 			}
@@ -136,7 +136,7 @@ func reviewDraft(t *testing.T, mailbox *draftMailbox) DraftReview {
 }
 
 func sendDraftArgs(digest string) map[string]string {
-	return map[string]string{"account_id": "account-1", "draft_id": "draft-1", "expected_content_digest": digest}
+	return map[string]string{"account_id": "account-1", "draft_id": "draft-1", "approval_id": "approval-1", "expected_content_digest": digest}
 }
 
 func TestDraftSendDeliversTheReviewedDraftUnchanged(t *testing.T) {
@@ -160,7 +160,8 @@ func TestDraftSendDeliversTheReviewedDraftUnchanged(t *testing.T) {
 	}
 
 	data := out.(mcpcontract.Result[DraftSentData]).Data
-	if data.MessageID != "sent-1" || data.ThreadID != "thread-1" || data.DraftID != "draft-1" {
+	if data.MessageID != "sent-1" || data.ThreadID != "thread-1" || data.DraftID != "draft-1" ||
+		data.ApprovalID != "approval-1" || data.ContentDigest != review.ContentDigest {
 		t.Fatalf("result = %#v", data)
 	}
 
@@ -222,6 +223,22 @@ func TestDraftSendRequiresAWellFormedDigestBeforeAnyRequest(t *testing.T) {
 	}
 }
 
+func TestDraftSendRequiresAnApprovalIDBeforeAnyRequest(t *testing.T) {
+	t.Parallel()
+
+	for _, approval := range []string{"", "  "} {
+		mailbox := newDraftMailbox()
+		args := sendDraftArgs(strings.Repeat("a", digestHexLength))
+		args["approval_id"] = approval
+		_, err := runDraftOperation(t, mailbox, "mail_draft_send", args)
+		requireSafeError(t, err, mcpcontract.InvalidInput)
+
+		if mailbox.reads != 0 || len(mailbox.sent) != 0 {
+			t.Fatalf("approval %q reached Gmail", approval)
+		}
+	}
+}
+
 func TestDraftSendUnclearOutcomeIsNotReplayed(t *testing.T) {
 	t.Parallel()
 
@@ -239,13 +256,15 @@ func TestDraftSendUnclearOutcomeIsNotReplayed(t *testing.T) {
 	}
 }
 
-func TestDraftReviewShowsReplyToAndEveryAttachment(t *testing.T) {
+func TestDraftReviewShowsEverythingThatGoesOut(t *testing.T) {
 	t.Parallel()
 
 	mailbox := newDraftMailbox()
 	mailbox.raw = strings.ReplaceAll(`From: alice@example.com
 To: bob@example.com
 Reply-To: elsewhere@example.com
+Sender: assistant@example.com
+In-Reply-To: <earlier@example.com>
 Subject: Plan
 Content-Type: multipart/mixed; boundary=outer
 
@@ -257,9 +276,10 @@ Content-Type: text/plain
 
 Hello
 --inner
-Content-Type: text/html
+Content-Type: text/html; charset=iso-8859-1
+Content-Transfer-Encoding: quoted-printable
 
-<p>Hello</p>
+<p>Different caf=E9</p>
 --inner--
 --outer
 Content-Type: application/pdf
@@ -288,19 +308,39 @@ A second text part
 	want := []DraftAttachment{
 		{Filename: "Café.pdf", ContentType: "application/pdf", SizeBytes: 5},
 		{Filename: "logo.png", ContentType: "image/png", SizeBytes: 2},
-		{ContentType: "text/plain", SizeBytes: 18},
 	}
 	if !slices.Equal(review.Attachments, want) {
 		t.Errorf("attachments = %#v", review.Attachments)
 	}
+
+	wantBodies := []DraftBody{
+		{ContentType: "text/plain", Text: "Hello"},
+		{ContentType: "text/html", Text: "<p>Different café</p>"},
+		{ContentType: "text/plain", Text: "A second text part"},
+	}
+	if !slices.Equal(review.Bodies, wantBodies) {
+		t.Errorf("bodies = %#v", review.Bodies)
+	}
+
+	wantHeaders := []DraftHeader{
+		{Name: "Content-Type", Value: "multipart/mixed; boundary=outer"},
+		{Name: "In-Reply-To", Value: "<earlier@example.com>"},
+		{Name: "Sender", Value: "assistant@example.com"},
+	}
+	if !slices.Equal(review.OtherHeaders, wantHeaders) {
+		t.Errorf("other headers = %#v", review.OtherHeaders)
+	}
 }
 
-func TestDraftReviewRefusesADraftWhoseAttachmentsCannotBeListed(t *testing.T) {
+func TestDraftReviewRefusesADraftThatCannotBeShownInFull(t *testing.T) {
 	t.Parallel()
 
 	for _, raw := range []string{
 		"To: bob@example.com\r\nContent-Type: multipart/mixed\r\n\r\ntext\r\n",
 		"To: bob@example.com\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\ncut off",
+		"To: bob@example.com\r\nContent-Type: text/html; charset=unknown-charset\r\n\r\ntext\r\n",
+		"To: bob@example.com\r\nContent-Type: text/html; charset=utf-8\r\n\r\nbad \xff byte\r\n",
+		"To: bob@example.com\r\nContent-Transfer-Encoding: x-unknown\r\n\r\ntext\r\n",
 	} {
 		mailbox := newDraftMailbox()
 		mailbox.raw = raw

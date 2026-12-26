@@ -1,6 +1,7 @@
 package mailworkflow
 
 import (
+	"bytes"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -11,29 +12,32 @@ import (
 	"net/mail"
 	"net/textproto"
 	"strings"
+	"unicode/utf8"
+
+	"golang.org/x/net/html/charset"
 )
 
 const maxDraftPartDepth = 20
 
 var errDraftParts = errors.New("draft parts are not readable")
 
-// draftAttachments lists every part an approver would not see as the message
-// text. An unreadable structure is an error, never a shorter list.
-func draftAttachments(message *mail.Message) ([]DraftAttachment, error) {
-	walk := draftPartWalk{bodies: map[string]bool{}, found: []DraftAttachment{}}
-	if err := walk.part(textproto.MIMEHeader(message.Header), message.Body, 0); err != nil {
-		return nil, err
+// draftParts collects what an approver has to see. Anything unreadable is an
+// error, never a shorter list.
+type draftParts struct {
+	bodies      []DraftBody
+	attachments []DraftAttachment
+}
+
+func readDraftParts(message *mail.Message) (draftParts, error) {
+	parts := draftParts{bodies: []DraftBody{}, attachments: []DraftAttachment{}}
+	if err := parts.part(textproto.MIMEHeader(message.Header), message.Body, 0); err != nil {
+		return draftParts{}, err
 	}
 
-	return walk.found, nil
+	return parts, nil
 }
 
-type draftPartWalk struct {
-	bodies map[string]bool
-	found  []DraftAttachment
-}
-
-func (w *draftPartWalk) part(header textproto.MIMEHeader, body io.Reader, depth int) error {
+func (w *draftParts) part(header textproto.MIMEHeader, body io.Reader, depth int) error {
 	if depth > maxDraftPartDepth {
 		return errDraftParts
 	}
@@ -66,35 +70,60 @@ func (w *draftPartWalk) part(header textproto.MIMEHeader, body io.Reader, depth 
 		}
 	}
 
-	if (contentType == "text/plain" || contentType == "text/html") && filename == "" && disposition != "attachment" && !w.bodies[contentType] {
-		w.bodies[contentType] = true
-
-		// Reading to the end finds a message that is cut off.
-		if _, err := io.Copy(io.Discard, body); err != nil {
-			return fmt.Errorf("read text: %w", err)
-		}
-
-		return nil
-	}
-
 	switch strings.ToLower(strings.TrimSpace(header.Get("Content-Transfer-Encoding"))) {
+	case "", "7bit", "8bit", "binary":
 	case "base64":
 		body = base64.NewDecoder(base64.StdEncoding, body)
 	case "quoted-printable":
 		body = quotedprintable.NewReader(body)
+	default:
+		return errDraftParts
 	}
 
-	size, err := io.Copy(io.Discard, body)
+	// Reading to the end finds a message that is cut off.
+	content, err := io.ReadAll(body)
 	if err != nil {
 		return fmt.Errorf("read part: %w", err)
 	}
 
-	w.found = append(w.found, DraftAttachment{Filename: decodeHeader(filename), ContentType: contentType, SizeBytes: size})
+	shown := strings.HasPrefix(contentType, "text/") && disposition != "attachment"
+	if shown {
+		text, err := decodeDraftText(content, params["charset"])
+		if err != nil {
+			return err
+		}
+
+		w.bodies = append(w.bodies, DraftBody{ContentType: contentType, Text: text})
+	}
+
+	if !shown || filename != "" {
+		w.attachments = append(w.attachments, DraftAttachment{Filename: decodeHeader(filename), ContentType: contentType, SizeBytes: int64(len(content))})
+	}
 
 	return nil
 }
 
-func (w *draftPartWalk) multipart(body io.Reader, boundary string, depth int) error {
+func decodeDraftText(content []byte, label string) (string, error) {
+	if label != "" {
+		reader, err := charset.NewReaderLabel(label, bytes.NewReader(content))
+		if err != nil {
+			return "", fmt.Errorf("open charset: %w", err)
+		}
+
+		if content, err = io.ReadAll(reader); err != nil {
+			return "", fmt.Errorf("decode charset: %w", err)
+		}
+	}
+
+	// U+FFFD stands for a character that could not be decoded.
+	if !utf8.Valid(content) || bytes.ContainsRune(content, utf8.RuneError) {
+		return "", errDraftParts
+	}
+
+	return string(content), nil
+}
+
+func (w *draftParts) multipart(body io.Reader, boundary string, depth int) error {
 	if boundary == "" {
 		return errDraftParts
 	}
