@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"strings"
+	"unicode"
 
 	"github.com/steipete/gogcli/internal/mailcompose"
 	"github.com/steipete/gogcli/internal/mcpcontract"
@@ -22,6 +23,18 @@ func validateDraft(in DraftInput) error {
 }
 
 func validateSend(in SendInput) error {
+	if a := in.SentApproval; a != nil {
+		if blank(a.ApprovalRef) || len(a.ApprovalRef) > 128 || strings.IndexFunc(a.ApprovalRef, unicode.IsControl) >= 0 || len(a.MessageIDs) == 0 || len(a.MessageIDs) > 256 {
+			return invalid("sent_approval requires a short approval_ref and 1-256 message_ids")
+		}
+
+		for _, id := range a.MessageIDs {
+			if !sentID.MatchString(id) {
+				return invalid("invalid sent_approval message ID")
+			}
+		}
+	}
+
 	if err := validateEmailRequest(in.EmailRequest); err != nil {
 		return err
 	}

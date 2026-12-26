@@ -98,6 +98,10 @@ All curated operations are `SafeRead` (retryable) and bounded. Grants may refere
 
 - `mail_compose_prepare` (read) renders a formatted mail preview from a verified sending identity with optional signature and reply context.
 - `mail_compose_draft` and `mail_compose_send` (writes) create or send formatted mail with derived reply headers; both have explicit call caps and non-replayable semantics.
+  - After the digest check, send searches the selected mailbox's SENT label for the union of all To, Cc and Bcc addresses except that account's own address. A verified From alias does not change the mailbox or the exception. Parsed addresses must match case-insensitively, including any plus tag.
+  - A matching recipient blocks a send for 48 hours by Gmail internal time, or indefinitely for the same subject after MIME decoding, case folding, whitespace normalization and removal of repeated Re, Fw and Fwd prefixes. A `precondition_failed` error shows up to ten uncovered IDs, UTC timestamps, subjects (first 255 characters) and rules, with an omitted count.
+  - Optional `sent_approval` carries `approval_ref` (1–128 bytes) and `message_ids`. Every attempt searches again. The receipt returns the reference and IDs actually covered. Neither this assertion nor the digest proves approval.
+  - The existing modify or full scope covers these reads. In addition to sender, optional reply and one write, reserve one list and one metadata GET per candidate. Self-only sends skip the search. With 32 attempts and no retries, 29 candidates fit (28 for replies). A further page, insufficient budget, failed read or unreadable metadata stops the send. Only a failed pre-write check is safe to retry. Gmail indexing lag and concurrent sends can escape a search. Raw catalog sends have no such check.
 - `docs_create_document`, `slides_create_presentation`, and `sheets_create_spreadsheet` (writes) create structured documents in one to two API calls, never share them, and return the created ID even on partial failure.
 
 ## Workflow resources

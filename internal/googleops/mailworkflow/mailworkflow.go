@@ -10,8 +10,10 @@ import (
 	"encoding/hex"
 	"fmt"
 	"mime"
+	"net/http"
 	"net/mail"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -78,9 +80,15 @@ type DraftInput struct {
 	ExpectedContentDigest string `json:"expected_content_digest,omitempty" jsonschema:"Optional stale-preview guard; checked before the write, never proof of approval or prepare"`
 }
 
+type SentApproval struct {
+	ApprovalRef string   `json:"approval_ref" jsonschema:"Short approval reference (1-128 bytes), for example D-0123"`
+	MessageIDs  []string `json:"message_ids" jsonschema:"Gmail message IDs of the Sent matches covered by this approval"`
+}
+
 type SendInput struct {
 	EmailRequest
-	ExpectedContentDigest string `json:"expected_content_digest,omitempty" jsonschema:"Optional stale-preview guard; checked before the write, never proof of approval or prepare"`
+	SentApproval          *SentApproval `json:"sent_approval,omitempty" jsonschema:"Name every approved Sent match and its approval reference. The check runs again. This assertion is never proof of human approval."`
+	ExpectedContentDigest string        `json:"expected_content_digest,omitempty" jsonschema:"Optional stale-preview guard; checked before the write, never proof of approval or prepare"`
 }
 
 type SenderSummary struct {
@@ -117,9 +125,10 @@ type DraftData struct {
 }
 
 type SentData struct {
-	MessageID string        `json:"message_id"`
-	ThreadID  string        `json:"thread_id,omitempty"`
-	Prepared  PreparedEmail `json:"prepared"`
+	SentApproval *SentApproval `json:"sent_approval,omitempty"`
+	MessageID    string        `json:"message_id"`
+	ThreadID     string        `json:"thread_id,omitempty"`
+	Prepared     PreparedEmail `json:"prepared"`
 }
 
 // Operations returns the approved bounded mail workflows.
@@ -203,7 +212,19 @@ func send(ctx context.Context, provider mcpcontract.ClientProvider, id mcpcontra
 		return mcpcontract.Result[SentData]{}, err
 	}
 
-	api, err := service(ctx, provider, id, "mail_compose_send")
+	client, err := mailClient(ctx, provider, id, "mail_compose_send")
+	if err != nil {
+		return mcpcontract.Result[SentData]{}, err
+	}
+
+	p := resolved.prepared
+
+	covered, err := checkSent(ctx, client, id.Email, p.Subject, slices.Concat(p.To, p.Cc, p.Bcc), in.SentApproval)
+	if err != nil {
+		return mcpcontract.Result[SentData]{}, err
+	}
+
+	api, err := gmailService(ctx, client)
 	if err != nil {
 		return mcpcontract.Result[SentData]{}, err
 	}
@@ -220,10 +241,16 @@ func send(ctx context.Context, provider mcpcontract.ClientProvider, id mcpcontra
 		return mcpcontract.Result[SentData]{}, outcomeUnknown("Google returned no message ID; reconcile before repeating")
 	}
 
+	var approval *SentApproval
+	if len(covered) > 0 {
+		approval = &SentApproval{ApprovalRef: in.SentApproval.ApprovalRef, MessageIDs: covered}
+	}
+
 	return mcpcontract.NewResult(id, SentData{
-		MessageID: sent.Id,
-		ThreadID:  sent.ThreadId,
-		Prepared:  resolved.prepared,
+		SentApproval: approval,
+		MessageID:    sent.Id,
+		ThreadID:     sent.ThreadId,
+		Prepared:     resolved.prepared,
 	}), nil
 }
 
@@ -307,7 +334,7 @@ func requiredCalls(operation string, hasReply bool) int64 {
 	return 2
 }
 
-func service(ctx context.Context, provider mcpcontract.ClientProvider, id mcpcontract.Identity, operation string) (*gmailapi.Service, error) {
+func mailClient(ctx context.Context, provider mcpcontract.ClientProvider, id mcpcontract.Identity, operation string) (*http.Client, error) {
 	if provider == nil {
 		return nil, invalid("client provider is required")
 	}
@@ -326,6 +353,19 @@ func service(ctx context.Context, provider mcpcontract.ClientProvider, id mcpcon
 		return nil, invalid("client provider returned no HTTP client")
 	}
 
+	return client, nil
+}
+
+func service(ctx context.Context, provider mcpcontract.ClientProvider, id mcpcontract.Identity, operation string) (*gmailapi.Service, error) {
+	client, err := mailClient(ctx, provider, id, operation)
+	if err != nil {
+		return nil, err
+	}
+
+	return gmailService(ctx, client)
+}
+
+func gmailService(ctx context.Context, client *http.Client) (*gmailapi.Service, error) {
 	api, err := gmailapi.NewService(ctx, option.WithHTTPClient(client))
 	if err != nil {
 		return nil, native.NativePublicError(err)

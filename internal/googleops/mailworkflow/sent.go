@@ -1,0 +1,216 @@
+package mailworkflow
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"mime"
+	"net/http"
+	"net/mail"
+	"net/url"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"golang.org/x/net/html/charset"
+	gmailapi "google.golang.org/api/gmail/v1"
+
+	"github.com/steipete/gogcli/internal/mailcompose"
+	"github.com/steipete/gogcli/internal/mcpcontract"
+)
+
+const maxReportedMatches = 10
+
+var (
+	subjectPrefix = regexp.MustCompile(`(?i)^(?:(?:re|fw|fwd)\s*:\s*)+`)
+	sentID        = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,256}$`)
+)
+
+func topic(subject string) string {
+	return subjectPrefix.ReplaceAllString(strings.Join(strings.Fields(subject), " "), "")
+}
+
+func checkFailed() error {
+	return &mcpcontract.Error{Category: mcpcontract.PreconditionFailed, Message: "Sent check failed or incomplete. Nothing sent. Safe to retry the check before sending."}
+}
+
+// checkSent takes parsed envelope recipients, independent of how the MIME was
+// produced. Use the selected account's non-replaying client for every request.
+func checkSent(ctx context.Context, client *http.Client, own, subject string, recipients []mailcompose.Address, approval *SentApproval) ([]string, error) {
+	wanted := make(map[string]bool)
+
+	terms := make([]string, 0, 3*len(recipients))
+	for _, addr := range recipients {
+		email := strings.ToLower(addr.Email)
+		if strings.EqualFold(email, own) || wanted[email] {
+			continue
+		}
+
+		if blank(email) || strings.ContainsAny(email, "\"\\\r\n") {
+			return nil, checkFailed()
+		}
+
+		wanted[email] = true
+		for _, field := range []string{"to", "cc", "bcc"} {
+			terms = append(terms, field+`:"`+email+`"`)
+		}
+	}
+
+	if len(terms) == 0 {
+		return nil, nil
+	}
+
+	// Reserve the final write. A distinct list and metadata budget is needed
+	// because messages.list returns IDs, not headers.
+	if requireBudget(ctx, 2) != nil {
+		return nil, checkFailed()
+	}
+	query := url.Values{
+		"labelIds": {"SENT"}, "includeSpamTrash": {"true"}, "maxResults": {"256"},
+		"q": {"{" + strings.Join(terms, " ") + "}"},
+	}
+
+	var page struct {
+		Messages           []*gmailapi.Message
+		NextPageToken      string
+		ResultSizeEstimate *int64
+	}
+	if !readSent(ctx, client, "", query, &page) || page.NextPageToken != "" || len(page.Messages) > 256 ||
+		(len(page.Messages) == 0 && page.ResultSizeEstimate == nil) ||
+		(page.ResultSizeEstimate != nil && (*page.ResultSizeEstimate < 0 || *page.ResultSizeEstimate > int64(len(page.Messages)))) ||
+		requireBudget(ctx, int64(len(page.Messages))+1) != nil {
+		return nil, checkFailed()
+	}
+
+	cutoff := now().Add(-48 * time.Hour)
+	seen := make(map[string]bool)
+	var matches, covered []string
+	fields := url.Values{
+		"format": {"metadata"}, "metadataHeaders": {"To", "Cc", "Bcc", "Subject"},
+		"fields": {"id,internalDate,payload/headers"},
+	}
+
+	for _, ref := range page.Messages {
+		if ref == nil || !sentID.MatchString(ref.Id) || seen[ref.Id] {
+			return nil, checkFailed()
+		}
+		seen[ref.Id] = true
+		var msg gmailapi.Message
+
+		if !readSent(ctx, client, "/"+ref.Id, fields, &msg) || msg.Id != ref.Id {
+			return nil, checkFailed()
+		}
+
+		match, err := sentMatch(&msg, wanted, subject, cutoff)
+		if err != nil {
+			return nil, err
+		}
+
+		if match != "" && approval != nil && slices.Contains(approval.MessageIDs, ref.Id) {
+			covered = append(covered, ref.Id)
+		} else if match != "" {
+			matches = append(matches, match)
+		}
+	}
+
+	if len(matches) == 0 {
+		return covered, nil
+	}
+
+	if len(matches) > maxReportedMatches {
+		matches = append(matches[:maxReportedMatches], fmt.Sprintf("%d more matches omitted", len(matches)-maxReportedMatches))
+	}
+
+	return nil, &mcpcontract.Error{Category: mcpcontract.PreconditionFailed, Message: "Nothing sent. Review these uncovered Sent matches before using sent_approval: " + strings.Join(matches, "; ")}
+}
+
+// Decode a bounded, complete response. The generated list type cannot
+// distinguish a missing resultSizeEstimate from a genuine empty mailbox.
+func readSent(ctx context.Context, client *http.Client, path string, query url.Values, dst any) bool {
+	const maxBytes = 1 << 20
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://gmail.googleapis.com/gmail/v1/users/me/messages"+path+"?"+query.Encode(), nil)
+	if err != nil {
+		return false
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+
+	return err == nil && len(data) <= maxBytes && utf8.Valid(data) && json.Unmarshal(data, dst) == nil
+}
+
+func sentMatch(msg *gmailapi.Message, wanted map[string]bool, subject string, cutoff time.Time) (string, error) {
+	if msg.InternalDate <= 0 || msg.Payload == nil {
+		return "", checkFailed()
+	}
+	decoder := mime.WordDecoder{CharsetReader: charset.NewReaderLabel}
+	parser := mail.AddressParser{WordDecoder: &decoder}
+	var prior string
+	var hasSubject, hasRecipient, same bool
+
+	for _, h := range msg.Payload.Headers {
+		if h == nil || blank(h.Name) {
+			return "", checkFailed()
+		}
+
+		switch strings.ToLower(h.Name) {
+		case "subject":
+			decoded, err := decoder.DecodeHeader(h.Value)
+			if hasSubject || err != nil || blank(decoded) {
+				return "", checkFailed()
+			}
+			prior, hasSubject = decoded, true
+		case "to", "cc", "bcc":
+			addresses, err := parser.ParseList(h.Value)
+			if err != nil {
+				return "", checkFailed()
+			}
+
+			for _, addr := range addresses {
+				hasRecipient = true
+				same = same || wanted[strings.ToLower(addr.Address)]
+			}
+		}
+	}
+
+	if !hasRecipient || !hasSubject {
+		return "", checkFailed()
+	}
+
+	if !same {
+		return "", nil
+	}
+	at := time.UnixMilli(msg.InternalDate).UTC()
+
+	var rules []string
+	if strings.EqualFold(topic(prior), topic(subject)) {
+		rules = append(rules, "same subject")
+	}
+
+	if !at.Before(cutoff) {
+		rules = append(rules, "within 48h")
+	}
+
+	if len(rules) == 0 {
+		return "", nil
+	}
+
+	// Keep even an unusually large external header within the tool error budget.
+	if runes := []rune(prior); len(runes) > 255 {
+		prior = string(runes[:255]) + "…"
+	}
+
+	return fmt.Sprintf("%s %s %q (%s)", msg.Id, at.Format(time.RFC3339Nano), prior, strings.Join(rules, ", ")), nil
+}
