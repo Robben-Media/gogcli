@@ -22,8 +22,11 @@ const (
 	draftSendOperation   = "mail_draft_send"
 )
 
-// The approval ID goes to the log, so its form leaves no room for an address or text.
-var approvalIDPattern = regexp.MustCompile(`^[A-Za-z0-9:._-]{8,200}$`)
+// Both IDs go to the log, so their form leaves no room for an address or text.
+var (
+	approvalIDPattern = regexp.MustCompile(`^[A-Za-z0-9:._-]{8,200}$`)
+	draftIDPattern    = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+)
 
 type DraftReviewInput struct {
 	mcpcontract.Selection
@@ -226,11 +229,19 @@ func draftDigest(threadID string, content []byte) string {
 }
 
 func validateDraftReview(in DraftReviewInput) error {
-	return validateID("draft_id", in.DraftID)
+	return validateDraftID(in.DraftID)
+}
+
+func validateDraftID(id string) error {
+	if !draftIDPattern.MatchString(id) {
+		return invalid("draft_id is required: at most 128 letters, digits, _ or -")
+	}
+
+	return nil
 }
 
 func validateDraftSend(in DraftSendInput) error {
-	if err := validateID("draft_id", in.DraftID); err != nil {
+	if err := validateDraftID(in.DraftID); err != nil {
 		return err
 	}
 

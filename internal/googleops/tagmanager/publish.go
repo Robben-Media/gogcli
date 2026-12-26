@@ -4,6 +4,7 @@ package tagmanager
 
 import (
 	"context"
+	"log/slog"
 	"regexp"
 	"strings"
 
@@ -67,6 +68,10 @@ func publishVersion(ctx context.Context, provider mcpcontract.ClientProvider, id
 		return mcpcontract.NewResult(id, PublishData{Outcome: outcomeAlreadyLive, LiveVersion: previous}), nil
 	}
 
+	if previous.Path == in.VersionPath {
+		return mcpcontract.Result[PublishData]{}, &mcpcontract.Error{Category: mcpcontract.PreconditionFailed, Message: "nothing was published: this version is already live, but with another fingerprint than the reviewed one"}
+	}
+
 	if previous.Path != in.ExpectedLiveVersion {
 		return mcpcontract.Result[PublishData]{}, &mcpcontract.Error{Category: mcpcontract.PreconditionFailed, Message: "nothing was published: another version is live: " + previous.Path}
 	}
@@ -75,6 +80,10 @@ func publishVersion(ctx context.Context, provider mcpcontract.ClientProvider, id
 	if err != nil {
 		return mcpcontract.Result[PublishData]{}, notPublished(err)
 	}
+
+	// Written before the publish, so a lost answer leaves a trace with the way back.
+	record := slog.Group("", "version_path", in.VersionPath, "previous_live_version", previous.Path)
+	mcpcontract.Audit(ctx, "tag manager publish requested", record)
 
 	response, err := api.Accounts.Containers.Versions.Publish(in.VersionPath).
 		Fingerprint(in.ExpectedFingerprint).
@@ -94,6 +103,8 @@ func publishVersion(ctx context.Context, provider mcpcontract.ClientProvider, id
 		return mcpcontract.Result[PublishData]{}, withWayBack(&mcpcontract.Error{Category: mcpcontract.OutcomeUnknown, Message: "Google did not confirm the published version"}, previous)
 	}
 
+	mcpcontract.Audit(ctx, "tag manager version published", record)
+
 	return mcpcontract.NewResult(id, PublishData{Outcome: outcomePublished, LiveVersion: published, PreviousLiveVersion: &previous}), nil
 }
 
@@ -107,6 +118,8 @@ func afterCompilerError(ctx context.Context, provider mcpcontract.ClientProvider
 	if live.Path != in.VersionPath {
 		return mcpcontract.Result[PublishData]{}, &mcpcontract.Error{Category: mcpcontract.UpstreamFailure, Message: "Tag Manager reported a compiler error and did not publish the version; still live: " + live.Path}
 	}
+
+	mcpcontract.Audit(ctx, "tag manager version published", slog.String("version_path", in.VersionPath), slog.String("previous_live_version", previous.Path))
 
 	return mcpcontract.NewResult(id, PublishData{Outcome: outcomePublished, LiveVersion: live, PreviousLiveVersion: &previous, CompilerError: true}), nil
 }
@@ -151,7 +164,7 @@ func notPublished(err error) error {
 
 func withWayBack(failure *mcpcontract.Error, previous Version) error {
 	if failure.Category != mcpcontract.OutcomeUnknown {
-		return failure
+		return notPublished(failure)
 	}
 
 	return &mcpcontract.Error{Category: failure.Category, Message: failure.Message + "; live before: " + previous.Path, Retryable: false}
@@ -187,6 +200,10 @@ func validatePublish(in PublishInput) error {
 
 	if containerPath(in.VersionPath) != containerPath(in.ExpectedLiveVersion) {
 		return mcpcontract.Invalid("both versions must belong to the same container") //nolint:wrapcheck // Typed public contract error.
+	}
+
+	if in.VersionPath == in.ExpectedLiveVersion {
+		return mcpcontract.Invalid("version_path and expected_live_version are the same version, so there is nothing to publish") //nolint:wrapcheck // Typed public contract error.
 	}
 
 	if in.ExpectedFingerprint == "" {

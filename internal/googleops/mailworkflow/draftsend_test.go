@@ -253,6 +253,29 @@ func TestDraftSendRequiresAnApprovalIDBeforeAnyRequest(t *testing.T) {
 	}
 }
 
+func TestDraftIDsLeaveNoRoomForText(t *testing.T) {
+	t.Parallel()
+
+	for _, id := range []string{"", "alice@example.com", "two words", "line\nbreak", strings.Repeat("r", 129)} {
+		for _, operation := range []string{"mail_draft_review", "mail_draft_send"} {
+			mailbox := newDraftMailbox()
+			args := sendDraftArgs(strings.Repeat("a", digestHexLength))
+			args["draft_id"] = id
+
+			if operation == "mail_draft_review" {
+				args = map[string]string{"account_id": "account-1", "draft_id": id}
+			}
+
+			_, err := runDraftOperation(t, mailbox, operation, args)
+			requireSafeError(t, err, mcpcontract.InvalidInput)
+
+			if mailbox.reads != 0 {
+				t.Errorf("%s: %q reached Gmail", operation, id)
+			}
+		}
+	}
+}
+
 func TestDraftSendUnclearOutcomeIsNotReplayed(t *testing.T) {
 	t.Parallel()
 
@@ -377,7 +400,7 @@ func TestDraftReviewAcceptsOrdinaryDrafts(t *testing.T) {
 	gmailDraft := strings.ReplaceAll(`MIME-Version: 1.0
 Date: Sat, 26 Dec 2026 10:00:00 -0600
 Message-ID: <CAexample@mail.gmail.com>
-Subject: Plan
+Subject: =?UTF-8?Q?Plan_=F0=9F=91=A9=E2=80=8D=F0=9F=92=BB?=
 From: Alice <alice@example.com>
 To: Bob <bob@example.com>
 Content-Type: multipart/mixed; boundary="000000000000aaaa0106"
@@ -461,6 +484,15 @@ func TestDraftThatCannotBeShownInFullIsNeitherReviewedNorSent(t *testing.T) {
 		"two file names":           {part("Content-Type: application/pdf; name=a.pdf\r\nContent-Disposition: attachment; filename=b.exe"), "two file names"},
 		"two encoded file names":   {part("Content-Disposition: attachment; filename=a.pdf; filename*=UTF-8''b.exe"), "two file names"},
 		"two names, other order":   {part("Content-Disposition: attachment; filename*=UTF-8''b.exe; filename=a.pdf"), "two file names"},
+		"unreadable file name":     {part("Content-Type: application/pdf; name=plan.pdf\r\nContent-Disposition: attachment; filename*=iso-8859-1''HIDDEN.exe"), "file name is not readable"},
+		"unreadable type name":     {part("Content-Type: application/pdf; name*=iso-8859-1''HIDDEN.exe\r\nContent-Disposition: attachment; filename=plan.pdf"), "file name is not readable"},
+		"part starts with a space": {mixed + "--b\r\n Hidden\r\n\r\nHello\r\n" + end, "starts with a space"},
+		"part starts with a tab":   {mixed + "--b\r\n\tHidden\r\nContent-Type: text/plain\r\n\r\nHello\r\n" + end, "starts with a space"},
+		"type text":                {part("Content-Type: text"), "Content-Type is not readable"},
+		"type html at top":         {"Content-Type: html\r\n\r\nHello", "Content-Type is not readable"},
+		"nameless program":         {part("Content-Type: application/octet-stream"), "no file name"},
+		"direction in subject":     {"Subject: =?UTF-8?Q?a=E2=80=AEb?=\r\n\r\nHello", "subject contains"},
+		"line break in subject":    {"Subject: =?UTF-8?Q?a=0Ab?=\r\n\r\nHello", "subject contains"},
 		"direction character":      {part("Content-Type: application/pdf\r\nContent-Disposition: attachment; filename*=UTF-8''a%E2%80%AEfdp.exe"), "direction characters"},
 		"control character":        {part("Content-Type: application/pdf\r\nContent-Disposition: attachment; filename*=UTF-8''a%0Ab.pdf"), "direction characters"},
 		"unknown character set":    {"Content-Type: text/html; charset=unknown-charset\r\n\r\nHello", "character set"},
