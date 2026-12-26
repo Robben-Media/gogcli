@@ -43,8 +43,17 @@ type DraftReview struct {
 	To            string `json:"to,omitempty"`
 	Cc            string `json:"cc,omitempty"`
 	Bcc           string `json:"bcc,omitempty"`
+	ReplyTo       string `json:"reply_to,omitempty" jsonschema:"Where answers go when it differs from the sender"`
 	Subject       string `json:"subject,omitempty"`
 	RawSize       int    `json:"raw_size"`
+
+	Attachments []DraftAttachment `json:"attachments" jsonschema:"Every part besides the first plain and the first HTML text, inline images included"`
+}
+
+type DraftAttachment struct {
+	Filename    string `json:"filename,omitempty"`
+	ContentType string `json:"content_type"`
+	SizeBytes   int64  `json:"size_bytes"`
 }
 
 type DraftSentData struct {
@@ -71,6 +80,11 @@ func reviewStoredDraft(ctx context.Context, provider mcpcontract.ClientProvider,
 		return mcpcontract.Result[DraftReview]{}, invalid("draft is not a readable email message")
 	}
 
+	attachments, err := draftAttachments(parsed)
+	if err != nil {
+		return mcpcontract.Result[DraftReview]{}, invalid("draft attachments cannot be listed, so it cannot be reviewed here")
+	}
+
 	field := func(name string) string {
 		return decodeHeader(strings.Join(parsed.Header[name], ", "))
 	}
@@ -84,28 +98,35 @@ func reviewStoredDraft(ctx context.Context, provider mcpcontract.ClientProvider,
 		To:            field("To"),
 		Cc:            field("Cc"),
 		Bcc:           field("Bcc"),
+		ReplyTo:       field("Reply-To"),
 		Subject:       field("Subject"),
 		RawSize:       len(stored.mime),
+		Attachments:   attachments,
 	}), nil
 }
 
 func sendStoredDraft(ctx context.Context, provider mcpcontract.ClientProvider, id mcpcontract.Identity, in DraftSendInput) (mcpcontract.Result[DraftSentData], error) {
 	if err := requireBudget(ctx, 2); err != nil {
-		return mcpcontract.Result[DraftSentData]{}, err
+		return mcpcontract.Result[DraftSentData]{}, notSent(err)
 	}
 
 	stored, err := loadDraft(ctx, provider, id, in.DraftID)
 	if err != nil {
-		return mcpcontract.Result[DraftSentData]{}, err
+		return mcpcontract.Result[DraftSentData]{}, notSent(err)
 	}
 
 	if subtle.ConstantTimeCompare([]byte(strings.ToLower(in.ExpectedContentDigest)), []byte(stored.digest)) != 1 {
 		return mcpcontract.Result[DraftSentData]{}, &mcpcontract.Error{Category: mcpcontract.PreconditionFailed, Message: "draft changed after its review; it was not sent and needs a new review and approval"}
 	}
 
+	// Retries of the read can use up the budget.
+	if err = requireBudget(ctx, 1); err != nil {
+		return mcpcontract.Result[DraftSentData]{}, notSent(err)
+	}
+
 	api, err := service(ctx, provider, id, draftSendOperation)
 	if err != nil {
-		return mcpcontract.Result[DraftSentData]{}, err
+		return mcpcontract.Result[DraftSentData]{}, notSent(err)
 	}
 
 	// Sending by ID alone would deliver whatever the draft holds at that moment.
@@ -117,7 +138,7 @@ func sendStoredDraft(ctx context.Context, provider mcpcontract.ClientProvider, i
 		Message: &gmailapi.Message{Raw: base64.URLEncoding.EncodeToString(stored.mime), ThreadId: stored.message.ThreadId},
 	}).Context(ctx).Do()
 	if err != nil {
-		return mcpcontract.Result[DraftSentData]{}, native.NativeWritePublicError(err)
+		return mcpcontract.Result[DraftSentData]{}, sendFailure(native.NativeWritePublicError(err))
 	}
 
 	if sent == nil || blank(sent.Id) {
@@ -130,6 +151,26 @@ func sendStoredDraft(ctx context.Context, provider mcpcontract.ClientProvider, i
 		ThreadID:      sent.ThreadId,
 		ContentDigest: stored.digest,
 	}), nil
+}
+
+// notSent marks a failure that happened before Gmail was asked to send.
+func notSent(err error) error {
+	failure := native.NativePublicError(err)
+	if failure.Category == mcpcontract.NotFound {
+		return sendFailure(failure)
+	}
+
+	return &mcpcontract.Error{Category: failure.Category, Message: "nothing was sent: " + failure.Message, Retryable: failure.Retryable}
+}
+
+// sendFailure explains a missing draft: Gmail deletes a draft when it sends it,
+// so a repeated call after a lost answer finds nothing.
+func sendFailure(failure *mcpcontract.Error) error {
+	if failure.Category != mcpcontract.NotFound {
+		return failure
+	}
+
+	return &mcpcontract.Error{Category: mcpcontract.NotFound, Message: "draft not found; this call sent nothing, but the draft may already have been sent. Check the Sent folder first"}
 }
 
 func loadDraft(ctx context.Context, provider mcpcontract.ClientProvider, id mcpcontract.Identity, draftID string) (storedDraft, error) {

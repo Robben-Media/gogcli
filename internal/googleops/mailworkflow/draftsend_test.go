@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 
@@ -30,6 +31,7 @@ type draftMailbox struct {
 	sent         []string
 	sentThreads  []string
 	reads        int
+	readStatus   int
 }
 
 func (m *draftMailbox) HTTPClient(_ context.Context, _ mcpcontract.Identity, opts mcpcontract.CallOptions) (*http.Client, error) {
@@ -43,6 +45,10 @@ func (m *draftMailbox) RoundTrip(request *http.Request) (*http.Response, error) 
 	case request.Method == http.MethodGet && request.URL.Path == "/gmail/v1/users/me/drafts/draft-1" && request.URL.Query().Get("format") == "raw":
 		m.reads++
 		status, body = http.StatusOK, fmt.Sprintf(`{"id":"draft-1","message":{"id":"stored-1","threadId":%q,"raw":%q}}`, m.threadID, base64.URLEncoding.EncodeToString([]byte(m.raw)))
+
+		if m.readStatus != 0 {
+			status, body = m.readStatus, `{}`
+		}
 
 		if m.editAfterGet != "" {
 			m.raw = m.editAfterGet
@@ -229,6 +235,100 @@ func TestDraftSendUnclearOutcomeIsNotReplayed(t *testing.T) {
 
 		if len(mailbox.sent) != 1 {
 			t.Fatalf("%s: %d send attempts", name, len(mailbox.sent))
+		}
+	}
+}
+
+func TestDraftReviewShowsReplyToAndEveryAttachment(t *testing.T) {
+	t.Parallel()
+
+	mailbox := newDraftMailbox()
+	mailbox.raw = strings.ReplaceAll(`From: alice@example.com
+To: bob@example.com
+Reply-To: elsewhere@example.com
+Subject: Plan
+Content-Type: multipart/mixed; boundary=outer
+
+--outer
+Content-Type: multipart/alternative; boundary=inner
+
+--inner
+Content-Type: text/plain
+
+Hello
+--inner
+Content-Type: text/html
+
+<p>Hello</p>
+--inner--
+--outer
+Content-Type: application/pdf
+Content-Disposition: attachment; filename="=?UTF-8?Q?Caf=C3=A9.pdf?="
+Content-Transfer-Encoding: base64
+
+aGVsbG8=
+--outer
+Content-Type: image/png; name=logo.png
+Content-Disposition: inline
+Content-Transfer-Encoding: base64
+
+aGk=
+--outer
+Content-Type: text/plain
+
+A second text part
+--outer--
+`, "\n", "\r\n")
+
+	review := reviewDraft(t, mailbox)
+	if review.ReplyTo != "elsewhere@example.com" {
+		t.Errorf("Reply-To = %q", review.ReplyTo)
+	}
+
+	want := []DraftAttachment{
+		{Filename: "Café.pdf", ContentType: "application/pdf", SizeBytes: 5},
+		{Filename: "logo.png", ContentType: "image/png", SizeBytes: 2},
+		{ContentType: "text/plain", SizeBytes: 18},
+	}
+	if !slices.Equal(review.Attachments, want) {
+		t.Errorf("attachments = %#v", review.Attachments)
+	}
+}
+
+func TestDraftReviewRefusesADraftWhoseAttachmentsCannotBeListed(t *testing.T) {
+	t.Parallel()
+
+	for _, raw := range []string{
+		"To: bob@example.com\r\nContent-Type: multipart/mixed\r\n\r\ntext\r\n",
+		"To: bob@example.com\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\ncut off",
+	} {
+		mailbox := newDraftMailbox()
+		mailbox.raw = raw
+		_, err := runDraftOperation(t, mailbox, "mail_draft_review", map[string]string{"account_id": "account-1", "draft_id": "draft-1"})
+		requireSafeError(t, err, mcpcontract.InvalidInput)
+	}
+}
+
+func TestDraftSendSaysWhenNothingWasSent(t *testing.T) {
+	t.Parallel()
+
+	for status, want := range map[int]struct {
+		category mcpcontract.ErrorCategory
+		message  string
+	}{
+		http.StatusNotFound:           {mcpcontract.NotFound, "may already have been sent"},
+		http.StatusForbidden:          {mcpcontract.Forbidden, "nothing was sent"},
+		http.StatusServiceUnavailable: {mcpcontract.UpstreamFailure, "nothing was sent"},
+	} {
+		mailbox := newDraftMailbox()
+		digest := reviewDraft(t, mailbox).ContentDigest
+		mailbox.readStatus = status
+
+		_, err := runDraftOperation(t, mailbox, "mail_draft_send", sendDraftArgs(digest))
+		requireSafeError(t, err, want.category)
+
+		if !strings.Contains(err.Error(), want.message) || len(mailbox.sent) != 0 {
+			t.Errorf("HTTP %d: err = %v, sent = %d", status, err, len(mailbox.sent))
 		}
 	}
 }

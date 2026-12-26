@@ -98,7 +98,7 @@ All curated operations are `SafeRead` (retryable) and bounded. Grants may refere
 
 - `mail_compose_prepare` (read) renders a formatted mail preview from a verified sending identity with optional signature and reply context.
 - `mail_compose_draft` and `mail_compose_send` (writes) create or send formatted mail with derived reply headers; both have explicit call caps and non-replayable semantics.
-- `mail_draft_review` (read) returns an existing draft's addresses, subject, message ID and content digest. `mail_draft_send` (write) sends that draft unchanged, only while its content still matches the required digest. It has its own grant, delivers the exact MIME message it checked, and returns the sent message and thread IDs.
+- `mail_draft_review` (read) returns an existing draft's addresses (Reply-To included), subject, attachment list, message ID and content digest. `mail_draft_send` (write) sends that draft unchanged, only while its content still matches the required digest. It has its own grant, delivers the exact MIME message it checked, and returns the sent message and thread IDs. Drafts above about 6 MB fail without being sent. The server does not check that a person approved the draft; that stays with the caller's rules.
 - `docs_create_document`, `slides_create_presentation`, and `sheets_create_spreadsheet` (writes) create structured documents in one to two API calls, never share them, and return the created ID even on partial failure.
 
 ## Workflow resources
