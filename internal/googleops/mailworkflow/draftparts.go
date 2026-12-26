@@ -28,6 +28,7 @@ const maxDraftPartDepth = 20
 var (
 	addressHeaders     = []string{"From", "To", "Cc", "Bcc", "Reply-To"}
 	singleDraftHeaders = append([]string{"Subject", "Content-Type", "Content-Disposition", "Content-Transfer-Encoding"}, addressHeaders...)
+	encodedName        = regexp.MustCompile(`(?i)name\*`)
 	twoFilenames       = regexp.MustCompile(`(?i)(file)?name\*[^;]*;.*name=|name=.*;\s*(file)?name\*`)
 )
 
@@ -60,9 +61,15 @@ func parseDraft(raw []byte) (draftContent, error) {
 		return draftContent{}, unreviewable("it is not a readable email message")
 	}
 
+	subject := decodeHeader(message.Header.Get("Subject"))
+	// U+200D only joins emoji.
+	if hidesText(strings.ReplaceAll(subject, "\u200d", "")) {
+		return draftContent{}, unreviewable("the subject contains control or direction characters")
+	}
+
 	content := draftContent{
 		addresses: map[string][]mailcompose.Address{},
-		subject:   decodeHeader(message.Header.Get("Subject")),
+		subject:   subject,
 		headers:   []DraftHeader{},
 		bodies:    []DraftBody{}, attachments: []DraftAttachment{},
 	}
@@ -102,7 +109,7 @@ func (c *draftContent) part(header textproto.MIMEHeader, body []byte, depth int)
 
 	if value := header.Get("Content-Type"); value != "" {
 		var err error
-		if contentType, params, err = mime.ParseMediaType(value); err != nil {
+		if contentType, params, err = mime.ParseMediaType(value); err != nil || !strings.Contains(contentType, "/") {
 			return unreviewable("a Content-Type is not readable")
 		}
 	}
@@ -139,6 +146,10 @@ func (c *draftContent) part(header textproto.MIMEHeader, body []byte, depth int)
 	}
 
 	text := strings.HasPrefix(contentType, "text/")
+	if filename == "" && !text && !strings.HasPrefix(contentType, "image/") {
+		return unreviewable("an attachment has no file name")
+	}
+
 	if text && attached && filename == "" {
 		return unreviewable("a text attachment has no file name")
 	}
@@ -182,6 +193,11 @@ func validHeaderText(name string, values []string) bool {
 func draftFilename(header textproto.MIMEHeader, typeName string) (string, bool, error) {
 	disposition, filename := "", ""
 
+	// The parser leaves out an encoded name whose character set it does not know.
+	if typeName == "" && encodedName.MatchString(header.Get("Content-Type")) {
+		return "", false, unreviewable("a file name is not readable")
+	}
+
 	for _, value := range []string{header.Get("Content-Type"), header.Get("Content-Disposition")} {
 		if twoFilenames.MatchString(value) {
 			return "", false, unreviewable("an attachment has two file names")
@@ -192,6 +208,10 @@ func draftFilename(header textproto.MIMEHeader, typeName string) (string, bool, 
 		kind, params, err := mime.ParseMediaType(value)
 		if err != nil {
 			return "", false, unreviewable("a Content-Disposition is not readable")
+		}
+
+		if params["filename"] == "" && encodedName.MatchString(value) {
+			return "", false, unreviewable("a file name is not readable")
 		}
 
 		disposition, filename = kind, decodeHeader(params["filename"])
@@ -259,6 +279,10 @@ func (c *draftContent) multipart(body []byte, boundary string, depth int) error 
 	}
 
 	for _, part := range parts {
+		if bytes.HasPrefix(part, []byte(" ")) || bytes.HasPrefix(part, []byte("\t")) {
+			return unreviewable("a part starts with a space or tab")
+		}
+
 		// A part may start with the empty line that ends its header.
 		message, err := mail.ReadMessage(io.MultiReader(strings.NewReader("X-Part: 1\r\n"), bytes.NewReader(part)))
 		if err != nil {
