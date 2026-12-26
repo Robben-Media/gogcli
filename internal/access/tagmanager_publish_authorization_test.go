@@ -29,6 +29,9 @@ func TestTagManagerPublishNeedsItsOwnRightAndScope(t *testing.T) {
 	}
 
 	publishScopes := []string{mcpcontract.TagManagerEditScope, mcpcontract.TagManagerPublishScope}
+	withoutGrant := granted
+	withoutGrant.Grants = []mcpcontract.Grant{granted.Grants[0]}
+	withoutGrant.Grants[0].Operations = editRights
 
 	for name, tc := range map[string]struct {
 		snapshot Snapshot
@@ -36,10 +39,13 @@ func TestTagManagerPublishNeedsItsOwnRightAndScope(t *testing.T) {
 		scopes   []string
 		want     mcpcontract.ErrorCategory
 	}{
-		"edit rights do not include it": {testSnapshot(editRights...), "acct-work", publishScopes, mcpcontract.Forbidden},
-		"account without the grant":     {granted, "acct-personal", publishScopes, mcpcontract.Forbidden},
-		"sign-in without publish scope": {granted, "acct-work", publishScopes[:1], mcpcontract.InsufficientScope},
-		"named caller and account":      {granted, "acct-work", publishScopes, ""},
+		"edit rights do not include it":      {testSnapshot(editRights...), "acct-work", publishScopes, mcpcontract.Forbidden},
+		"account without the grant":          {granted, "acct-personal", publishScopes, mcpcontract.Forbidden},
+		"sign-in without publish scope":      {granted, "acct-work", publishScopes[:1], mcpcontract.InsufficientScope},
+		"publish enabled, only edit granted": {withoutGrant, "acct-work", publishScopes, mcpcontract.Forbidden},
+		"publish scope without read":         {granted, "acct-work", publishScopes[1:], mcpcontract.InsufficientScope},
+		"read and publish scope":             {granted, "acct-work", []string{mcpcontract.TagManagerReadScope, mcpcontract.TagManagerPublishScope}, ""},
+		"named caller and account":           {granted, "acct-work", publishScopes, ""},
 		// Patterns that covered other Tag Manager operations before this one existed.
 		"old publish pattern": {byPattern("tagmanager:publish"), "acct-work", publishScopes, mcpcontract.Forbidden},
 		"old method pattern":  {byPattern("tagmanager:tagmanager.accounts.*"), "acct-work", publishScopes, mcpcontract.Forbidden},

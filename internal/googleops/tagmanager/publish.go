@@ -43,7 +43,7 @@ const (
 type PublishData struct {
 	Outcome             string   `json:"outcome" jsonschema:"published, or already_live when the requested version was live before this call and nothing was published"`
 	LiveVersion         Version  `json:"live_version"`
-	PreviousLiveVersion *Version `json:"previous_live_version,omitempty" jsonschema:"Version this call replaced; publish it to go back"`
+	PreviousLiveVersion *Version `json:"previous_live_version,omitempty" jsonschema:"Version that was live when this call checked; publish it to go back. A publish by someone else after that check is not noticed"`
 	CompilerError       bool     `json:"compiler_error,omitempty" jsonschema:"Tag Manager reported a compiler error although live_version is live"`
 }
 
