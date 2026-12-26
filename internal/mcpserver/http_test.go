@@ -285,12 +285,14 @@ func TestHTTPGatewayListenSlots(t *testing.T) {
 
 	synctest.Test(t, func(t *testing.T) {
 		fixture := newHTTPFixture(t, httpFixtureOptions{globalSlots: 1, callerSlots: 1})
+
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 
 		listen := func(streamCtx context.Context, want int) *httptest.ResponseRecorder {
 			t.Helper()
 
+			//nolint:contextcheck // The stream context replaces the request context below.
 			req := fixture.raw(t, http.MethodPost, "/mcp", fixture.workToken, httpTestHost, "", map[string]string{
 				"Mcp-Method": "subscriptions/listen", "Mcp-Protocol-Version": "2026-07-28",
 			}, []byte(`{"jsonrpc":"2.0","id":1,"method":"subscriptions/listen","params":{
@@ -299,6 +301,7 @@ func TestHTTPGatewayListenSlots(t *testing.T) {
 			rec := httptest.NewRecorder()
 
 			go fixture.handler.ServeHTTP(rec, req.WithContext(streamCtx))
+
 			synctest.Wait()
 
 			if rec.Code != want || (want == http.StatusOK && !strings.Contains(rec.Body.String(), "notifications/subscriptions/acknowledged")) {
@@ -314,6 +317,7 @@ func TestHTTPGatewayListenSlots(t *testing.T) {
 		rec := httptest.NewRecorder()
 
 		go fixture.handler.ServeHTTP(rec, legacy.WithContext(ctx))
+
 		synctest.Wait()
 
 		if !strings.Contains(rec.Body.String(), "notifications/subscriptions/acknowledged") {
@@ -352,6 +356,7 @@ func TestHTTPGatewayListenSlots(t *testing.T) {
 		}
 
 		replacement := listen(ctx, http.StatusOK)
+
 		if err := fixture.handler.Runtimes()[0].ReloadAccess(access.Snapshot{}); err != nil {
 			t.Fatal(err)
 		}

@@ -255,6 +255,7 @@ func (g *HTTPGateway) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	defer cancel()
 
 	req = req.WithContext(withHTTPCaller(ctx, caller))
+
 	listen, err := isListenRequest(w, req, caller.runtime.maxBodyBytes)
 	if err != nil {
 		var tooLarge *http.MaxBytesError
