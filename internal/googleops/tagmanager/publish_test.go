@@ -1,11 +1,14 @@
 package tagmanager
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 
@@ -24,6 +27,7 @@ type container struct {
 	publishBody   string
 	rejects       bool
 	publishes     []string
+	audit         *slog.Logger
 }
 
 func versionJSON(id string) string {
@@ -77,7 +81,7 @@ func publish(t *testing.T, c *container, raw string) (PublishData, error) {
 		return PublishData{}, err //nolint:wrapcheck // Test helper returns the decoder error unchanged.
 	}
 
-	out, err := call.Run(native.WithUpstreamBudget(t.Context(), 8), mcpcontract.Identity{AccountID: "acct"})
+	out, err := call.Run(mcpcontract.WithAudit(native.WithUpstreamBudget(t.Context(), 8), c.audit), mcpcontract.Identity{AccountID: "acct"})
 	if err != nil {
 		return PublishData{}, err //nolint:wrapcheck // Test helper returns the operation error unchanged.
 	}
@@ -147,18 +151,18 @@ func TestPublishRefusesWhenTheReviewNoLongerHolds(t *testing.T) {
 	t.Parallel()
 
 	for name, tc := range map[string]struct {
-		live, request string
+		live, request, message string
 	}{
-		"somebody else published":   {"9", validPublish},
-		"live version edited since": {"8", strings.Replace(validPublish, `"80"`, `"81"`, 1)},
+		"somebody else published":   {"9", validPublish, "another version is live: accounts/1/containers/2/versions/9"},
+		"live version edited since": {"8", strings.Replace(validPublish, `"80"`, `"81"`, 1), "already live, but with another fingerprint"},
 	} {
 		c := newContainer()
 		c.live = tc.live
 		_, err := publish(t, c, tc.request)
 		requireCategory(t, err, mcpcontract.PreconditionFailed)
 
-		if len(c.publishes) != 0 {
-			t.Errorf("%s: published anyway", name)
+		if len(c.publishes) != 0 || !strings.Contains(err.Error(), tc.message) {
+			t.Errorf("%s: publishes = %d, err = %v", name, len(c.publishes), err)
 		}
 	}
 }
@@ -203,6 +207,63 @@ func TestCompilerErrorSaysWhatIsLive(t *testing.T) {
 	}
 }
 
+func TestRefusedPublishSaysNothingWasPublished(t *testing.T) {
+	t.Parallel()
+
+	for _, status := range []int{http.StatusBadRequest, http.StatusForbidden, http.StatusPreconditionFailed} {
+		c := newContainer()
+		c.publishStatus, c.publishBody, c.rejects = status, `{}`, true
+		_, err := publish(t, c, validPublish)
+
+		var typed *mcpcontract.Error
+		if !errors.As(err, &typed) || typed.Category == mcpcontract.OutcomeUnknown || !strings.Contains(typed.Message, "nothing was published") || len(c.publishes) != 1 {
+			t.Errorf("HTTP %d: err = %v, publishes = %d", status, err, len(c.publishes))
+		}
+	}
+}
+
+func TestPublishLeavesATraceBeforeAndAfter(t *testing.T) {
+	t.Parallel()
+
+	const requested, published = "tag manager publish requested", "tag manager version published"
+
+	for name, tc := range map[string]struct {
+		change func(*container)
+		want   []string
+	}{
+		"published":   {func(*container) {}, []string{requested, published}},
+		"lost answer": {func(c *container) { c.publishStatus, c.publishBody = http.StatusBadGateway, `{}` }, []string{requested}},
+		"not tried":   {func(c *container) { c.live = "9" }, nil},
+	} {
+		c := newContainer()
+		tc.change(c)
+
+		var output bytes.Buffer
+
+		c.audit = slog.New(slog.NewJSONHandler(&output, nil))
+		_, _ = publish(t, c, validPublish)
+
+		var messages []string
+
+		for line := range strings.Lines(output.String()) {
+			var entry map[string]string
+			if err := json.Unmarshal([]byte(line), &entry); err != nil {
+				t.Fatal(err)
+			}
+
+			messages = append(messages, entry["msg"])
+
+			if entry["version_path"] != targetPath || entry["previous_live_version"] != livePath || strings.Contains(line, "Version 7") {
+				t.Errorf("%s: %s", name, line)
+			}
+		}
+
+		if !slices.Equal(messages, tc.want) {
+			t.Errorf("%s: messages = %q", name, messages)
+		}
+	}
+}
+
 func TestUnconfirmedPublishIsUnclear(t *testing.T) {
 	t.Parallel()
 
@@ -225,6 +286,7 @@ func TestPublishNeedsExactPathsAndFingerprint(t *testing.T) {
 		{`"80"`, `""`},
 		{livePath, ""},
 		{livePath, "accounts/1/containers/3/versions/7"},
+		{livePath, targetPath},
 		{targetPath, ""},
 		{targetPath, "accounts/1/containers/2"},
 		{targetPath, "accounts/1/containers/2/workspaces/8"},
