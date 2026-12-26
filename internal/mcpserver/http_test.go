@@ -16,6 +16,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -253,6 +254,81 @@ func TestHTTPGatewayBodyAndConcurrencyBounds(t *testing.T) {
 	}
 }
 
+func TestHTTPGatewayListenSlots(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		fixture := newHTTPFixture(t, httpFixtureOptions{globalSlots: 1, callerSlots: 1})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		listen := func(streamCtx context.Context) *httptest.ResponseRecorder {
+			t.Helper()
+
+			req := fixture.raw(t, http.MethodPost, "/mcp", fixture.workToken, httpTestHost, "", map[string]string{
+				"Mcp-Method": "subscriptions/listen", "Mcp-Protocol-Version": "2026-07-28",
+			}, []byte(`{"jsonrpc":"2.0","id":1,"method":"subscriptions/listen","params":{
+				"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},
+				"notifications":{"toolsListChanged":true}}}`))
+			rec := httptest.NewRecorder()
+
+			go fixture.handler.ServeHTTP(rec, req.WithContext(streamCtx))
+			synctest.Wait()
+
+			return rec
+		}
+		requireListening := func(rec *httptest.ResponseRecorder) {
+			t.Helper()
+
+			if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "notifications/subscriptions/acknowledged") {
+				t.Fatalf("listen: %d %s", rec.Code, rec.Body)
+			}
+		}
+
+		first, disconnect := context.WithCancel(ctx)
+		defer disconnect()
+
+		requireListening(listen(first))
+		for range 63 {
+			requireListening(listen(ctx))
+		}
+
+		if rec := listen(ctx); rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("listener over limit: %d %s", rec.Code, rec.Body)
+		}
+
+		call := fixture.raw(t, http.MethodPost, "/mcp", fixture.workToken, httpTestHost, "", nil,
+			[]byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"accounts_list","arguments":{}}}`))
+		if resp := doRaw(t, fixture.handler, call); resp.StatusCode != http.StatusOK || !strings.Contains(resp.Body, `"work"`) {
+			t.Fatalf("tool call with full listener pool: %d %s", resp.StatusCode, resp.Body)
+		}
+
+		disconnect()
+		synctest.Wait()
+		replacement := listen(ctx)
+		requireListening(replacement)
+
+		if err := fixture.handler.Runtimes()[0].ReloadAccess(access.Snapshot{}); err != nil {
+			t.Fatal(err)
+		}
+
+		time.Sleep(time.Second) // Advance the SDK's notification timer in virtual time.
+		synctest.Wait()
+
+		if !strings.Contains(replacement.Body.String(), "notifications/tools/list_changed") {
+			t.Fatalf("missing tool list change: %s", replacement.Body)
+		}
+
+		// Let the gateway deadline expire without cancelling the client context.
+		time.Sleep(15 * time.Second)
+		synctest.Wait()
+
+		for range 64 {
+			requireListening(listen(ctx))
+		}
+	})
+}
+
 func TestHTTPGatewayShutdownAndCancel(t *testing.T) {
 	t.Parallel()
 
@@ -376,7 +452,7 @@ type blockSearch struct {
 }
 
 type httpFixture struct {
-	handler   http.Handler
+	handler   *mcpserver.HTTPGateway
 	host      string
 	workToken string
 	mailToken string
