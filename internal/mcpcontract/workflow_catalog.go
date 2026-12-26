@@ -12,6 +12,10 @@ const (
 	BusinessManageScope = "https://www.googleapis.com/auth/business.manage"
 	// DriveFullScope is required to add permissions to files the app did not create.
 	DriveFullScope = "https://www.googleapis.com/auth/drive"
+
+	TagManagerReadScope    = "https://www.googleapis.com/auth/tagmanager.readonly"
+	TagManagerEditScope    = "https://www.googleapis.com/auth/tagmanager.edit.containers"
+	TagManagerPublishScope = "https://www.googleapis.com/auth/tagmanager.publish"
 )
 
 // WorkflowCatalog is opt-in authoring functionality, separate from the original
@@ -33,6 +37,7 @@ func WorkflowCatalog() []Definition {
 		{Name: "businessprofile_list_reviews", Description: "List reviews for one exact Business Profile accounts/{id} parent and locations/{id} in one bounded page of at most 50, newest update first: average rating, total review count, and per review the reviewer display name, star rating, comment, create/update time, reply presence and reply text. One API call; read-only, no reply or delete.", Actions: []string{"businessprofile:reviews.list"}, Scopes: []string{BusinessManageScope}, Retry: SafeRead},
 		{Name: "businessprofile_fetch_daily_metrics", Description: "Fetch daily Business Profile performance metrics for one exact locations/{id} over a start_date..end_date range shorter than 18 months: CALL_CLICKS, BUSINESS_DIRECTION_REQUESTS and WEBSITE_CLICKS by default, or a chosen subset including the four BUSINESS_IMPRESSIONS_* metrics. Returns per-day values with monthly and range totals. One API call; read-only.", Actions: []string{"businessprofile:performance.fetch"}, Scopes: []string{BusinessManageScope}, Retry: SafeRead},
 		{Name: "drive_share_user_silent", Description: "Share one exact Drive file with one individual user as reader, commenter or writer, with notification email always off. Never shares to groups, domains or anyone, never transfers ownership, never sends a message. One API call; requires an explicit write grant; on unknown outcome list permissions before repeating.", Actions: []string{"drive:share.user.silent"}, Scopes: []string{DriveFullScope}, Retry: NonReplayableWrite},
+		{Name: "tagmanager_publish_version", Description: "Publish one exact Tag Manager container version. Reads the live version first and stops if it cannot, so the result always names the version to publish again to go back. Changes the live site; requires explicit publish authorization and write grant. Two API calls; unknown outcome requires reconciliation, never blind replay.", Actions: []string{"tagmanager:workflow.publish"}, Scopes: []string{TagManagerReadScope, TagManagerPublishScope}, Retry: NonReplayableWrite},
 	}...)
 
 	return append(definitions, mediaDefinitions()...)
