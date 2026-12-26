@@ -16,6 +16,18 @@ func TestTagManagerPublishNeedsItsOwnRightAndScope(t *testing.T) {
 	granted := testSnapshot(append([]string{publish}, editRights...)...)
 	granted.Grants[0].AccountIDs = []string{"acct-work"}
 
+	byPattern := func(pattern string) Snapshot {
+		snapshot := testSnapshot(append([]string{publish}, editRights...)...)
+		snapshot.Grants[0].Operations = []string{pattern}
+
+		return snapshot
+	}
+
+	definition, ok := mcpcontract.Lookup(publish)
+	if !ok {
+		t.Fatal("publish is not in the catalog")
+	}
+
 	publishScopes := []string{mcpcontract.TagManagerEditScope, mcpcontract.TagManagerPublishScope}
 
 	for name, tc := range map[string]struct {
@@ -28,6 +40,9 @@ func TestTagManagerPublishNeedsItsOwnRightAndScope(t *testing.T) {
 		"account without the grant":     {granted, "acct-personal", publishScopes, mcpcontract.Forbidden},
 		"sign-in without publish scope": {granted, "acct-work", publishScopes[:1], mcpcontract.InsufficientScope},
 		"named caller and account":      {granted, "acct-work", publishScopes, ""},
+		// Patterns that covered other Tag Manager operations before this one existed.
+		"old publish pattern": {byPattern("tagmanager:publish"), "acct-work", publishScopes, mcpcontract.Forbidden},
+		"old method pattern":  {byPattern("tagmanager:tagmanager.accounts.*"), "acct-work", publishScopes, mcpcontract.Forbidden},
 	} {
 		work := testIdentity("acct-work", "work@example.com", "workspace")
 		personal := testIdentity("acct-personal", "me@example.com", "personal")
@@ -38,7 +53,7 @@ func TestTagManagerPublishNeedsItsOwnRightAndScope(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		_, err = authorizer.Authorize(t.Context(), mcpcontract.Principal{ID: "local"}, tc.account, publish, []string{"tagmanager:workflow.publish"})
+		_, err = authorizer.Authorize(t.Context(), mcpcontract.Principal{ID: "local"}, tc.account, publish, definition.Actions)
 
 		var typed *mcpcontract.Error
 
