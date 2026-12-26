@@ -69,7 +69,8 @@ const storedKeyEvent = `{"name":"properties/1/keyEvents/2","eventName":"form_sen
 // keyEventStore answers the read and the delete of one key event.
 type keyEventStore struct {
 	getStatus, deleteStatus int
-	getBody                 string
+	getBody, deleteBody     string
+	version                 string
 	deletes                 int
 	getQuery                string
 }
@@ -77,17 +78,29 @@ type keyEventStore struct {
 func (s *keyEventStore) RoundTrip(request *http.Request) (*http.Response, error) {
 	status, body := http.StatusNotFound, `{}`
 
-	if request.URL.Path == "/v1beta/properties/1/keyEvents/2" {
+	if request.URL.Path == "/v1"+s.release()+"/properties/1/keyEvents/2" {
 		switch request.Method {
 		case http.MethodGet:
 			status, body, s.getQuery = s.getStatus, s.getBody, request.URL.RawQuery
 		case http.MethodDelete:
 			s.deletes++
 			status = s.deleteStatus
+
+			if s.deleteBody != "" {
+				body = s.deleteBody
+			}
 		}
 	}
 
 	return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: request}, nil
+}
+
+func (s *keyEventStore) release() string {
+	if s.version == "" {
+		return "beta"
+	}
+
+	return s.version
 }
 
 func (s *keyEventStore) HTTPClient(_ context.Context, _ mcpcontract.Identity, opts mcpcontract.CallOptions) (*http.Client, error) {
@@ -102,7 +115,7 @@ func (s *keyEventStore) HTTPClient(_ context.Context, _ mcpcontract.Identity, op
 func deleteKeyEvent(t *testing.T, store *keyEventStore) (string, error) {
 	t.Helper()
 
-	call, err := catalogOperation(t, store, "google_analytics_admin_beta_properties_keyevents_delete").Decode(json.RawMessage(`{"account_id":"acct","name":"properties/1/keyEvents/2","fields":"name"}`))
+	call, err := catalogOperation(t, store, "google_analytics_admin_"+store.release()+"_properties_keyevents_delete").Decode(json.RawMessage(`{"account_id":"acct","name":"properties/1/keyEvents/2","fields":"name"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,15 +131,38 @@ func deleteKeyEvent(t *testing.T, store *keyEventStore) (string, error) {
 func TestKeyEventDeleteReturnsWhatItRemoved(t *testing.T) {
 	t.Parallel()
 
-	store := &keyEventStore{getStatus: http.StatusOK, getBody: storedKeyEvent, deleteStatus: http.StatusOK}
+	for name, store := range map[string]*keyEventStore{
+		"beta":              {},
+		"alpha":             {version: "alpha"},
+		"empty with spaces": {deleteBody: "{ \n}"},
+	} {
+		store.getStatus, store.getBody, store.deleteStatus = http.StatusOK, storedKeyEvent, http.StatusOK
 
-	got, err := deleteKeyEvent(t, store)
-	if err != nil {
-		t.Fatal(err)
+		got, err := deleteKeyEvent(t, store)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+
+		if want := `{"deleted":true,"key_event":` + storedKeyEvent + `}`; got != want || store.deletes != 1 || store.getQuery != "" {
+			t.Errorf("%s: data = %s, deletes = %d, read query = %q", name, got, store.deletes, store.getQuery)
+		}
 	}
+}
 
-	if want := `{"deleted":true,"key_event":` + storedKeyEvent + `}`; got != want || store.deletes != 1 || store.getQuery != "" {
-		t.Fatalf("data = %s, deletes = %d, read query = %q", got, store.deletes, store.getQuery)
+func TestRefusedKeyEventDeleteIsAnError(t *testing.T) {
+	t.Parallel()
+
+	for status, want := range map[int]mcpcontract.ErrorCategory{
+		http.StatusForbidden: mcpcontract.Forbidden,
+		http.StatusNotFound:  mcpcontract.NotFound,
+	} {
+		store := &keyEventStore{getStatus: http.StatusOK, getBody: storedKeyEvent, deleteStatus: status}
+		got, err := deleteKeyEvent(t, store)
+
+		var typed *mcpcontract.Error
+		if !errors.As(err, &typed) || typed.Category != want || got != "" || store.deletes != 1 {
+			t.Errorf("HTTP %d: data = %q, err = %v, deletes = %d", status, got, err, store.deletes)
+		}
 	}
 }
 
