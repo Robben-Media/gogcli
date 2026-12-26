@@ -1,11 +1,13 @@
 package mcpserver
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -13,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/steipete/gogcli/internal/access"
@@ -28,6 +31,7 @@ const (
 	httpBusyMessage         = "too many requests"
 	minHTTPBearerBytes      = 32
 	defaultHTTPGlobalSlots  = 64
+	httpListenSlots         = 64 // Room for 41 observed sessions plus reconnects, bounded across all principals.
 	httpShutdownTimeout     = 5 * time.Second
 	httpReadHeaderTimeout   = 10 * time.Second
 	httpIdleTimeout         = 60 * time.Second
@@ -67,7 +71,9 @@ type HTTPGateway struct {
 	callers        []*httpCallerState
 	mcp            *mcp.StreamableHTTPHandler
 	requestTimeout time.Duration
+	totalSlots     chan struct{}
 	globalSlots    chan struct{}
+	listenSlots    chan struct{}
 }
 
 type httpCallerState struct {
@@ -128,7 +134,9 @@ func NewHTTPGateway(cfg HTTPHandlerConfig) (*HTTPGateway, error) {
 		allowedOrigins: origins,
 		callers:        make([]*httpCallerState, 0, len(cfg.HTTP.Callers)),
 		requestTimeout: timeout,
+		totalSlots:     make(chan struct{}, globalConcurrency+httpListenSlots),
 		globalSlots:    make(chan struct{}, globalConcurrency),
+		listenSlots:    make(chan struct{}, httpListenSlots),
 	}
 
 	principalSlots := make(map[string]chan struct{})
@@ -234,24 +242,74 @@ func (g *HTTPGateway) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	if !tryAcquire(g.globalSlots) {
+	// Bound body reads before we know which pool the request belongs to.
+	if !tryAcquire(g.totalSlots) {
 		http.Error(w, httpBusyMessage, http.StatusTooManyRequests)
 		return
 	}
-	defer releaseSlot(g.globalSlots)
-
-	if !tryAcquire(caller.slots) {
-		http.Error(w, httpBusyMessage, http.StatusTooManyRequests)
-		return
-	}
-	defer releaseSlot(caller.slots)
+	defer releaseSlot(g.totalSlots)
 
 	// Each tool call stops at requestTimeout inside the runtime. The HTTP
 	// request lives a margin longer so that call's result is still written.
 	ctx, cancel := context.WithTimeout(req.Context(), g.requestTimeout+httpResponseMargin)
 	defer cancel()
 
-	g.mcp.ServeHTTP(w, req.WithContext(withHTTPCaller(ctx, caller)))
+	req = req.WithContext(withHTTPCaller(ctx, caller))
+
+	listen, err := isListenRequest(w, req, caller.runtime.maxBodyBytes)
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			http.Error(w, fmt.Sprintf("request body exceeds %d bytes", tooLarge.Limit), http.StatusRequestEntityTooLarge)
+		} else {
+			http.Error(w, "failed to read body", http.StatusBadRequest)
+		}
+
+		return
+	}
+
+	pool := g.globalSlots
+	if listen {
+		pool = g.listenSlots
+	}
+
+	if !tryAcquire(pool) {
+		http.Error(w, httpBusyMessage, http.StatusTooManyRequests)
+		return
+	}
+	defer releaseSlot(pool)
+
+	if !listen {
+		if !tryAcquire(caller.slots) {
+			http.Error(w, httpBusyMessage, http.StatusTooManyRequests)
+			return
+		}
+		defer releaseSlot(caller.slots)
+	}
+
+	g.mcp.ServeHTTP(w, req)
+}
+
+// Mcp-Method is not checked for legacy requests or batches. Use the SDK's
+// single-message decoder and replay the exact bytes to the transport.
+func isListenRequest(w http.ResponseWriter, req *http.Request, limit int64) (bool, error) {
+	if req.Method != http.MethodPost || req.Body == nil {
+		return false, nil
+	}
+
+	body, err := io.ReadAll(http.MaxBytesReader(w, req.Body, limit))
+	if err != nil {
+		return false, fmt.Errorf("read MCP request: %w", err)
+	}
+
+	_ = req.Body.Close()
+	req.Body = io.NopCloser(bytes.NewReader(body))
+
+	// Batches and malformed input stay on the ordinary path.
+	msg, err := jsonrpc.DecodeMessage(body)
+	call, ok := msg.(*jsonrpc.Request)
+
+	return err == nil && ok && call.IsCall() && call.Method == "subscriptions/listen", nil
 }
 
 func (g *HTTPGateway) originAllowed(req *http.Request) bool {

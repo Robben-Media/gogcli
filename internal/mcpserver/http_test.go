@@ -16,6 +16,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -209,7 +210,7 @@ func TestHTTPGatewayBodyAndConcurrencyBounds(t *testing.T) {
 	release := make(chan struct{})
 	fixture := newHTTPFixture(t, httpFixtureOptions{
 		globalSlots: 1,
-		callerSlots: 1,
+		callerSlots: 2, // Saturate only the global limit.
 		maxBody:     2048,
 		blockSearch: &blockSearch{started: started, release: release},
 	})
@@ -246,11 +247,127 @@ func TestHTTPGatewayBodyAndConcurrencyBounds(t *testing.T) {
 		t.Fatalf("busy %d %q", resp.StatusCode, resp.Body)
 	}
 
+	const listen = `{"jsonrpc":"2.0","id":1,"method":"subscriptions/listen","params":{"notifications":{}}}`
+	const call = `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"accounts_list","arguments":{}}}`
+	const modernCall = `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"accounts_list","arguments":{},
+		"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}`
+
+	for _, tc := range []struct {
+		name, version, body string
+	}{
+		{"older version", "2025-11-25", call},
+		{"missing version", "", call},
+		{"legacy batch", "2025-03-26", "[" + listen + "," + call + "]"},
+		{"modern batch", "2026-07-28", "[" + modernCall + "]"},
+		{"method mismatch", "2026-07-28", modernCall},
+	} {
+		req := fixture.raw(t, http.MethodPost, "/mcp", fixture.workToken, httpTestHost, "", map[string]string{
+			"Mcp-Method": "subscriptions/listen", "Mcp-Name": "accounts_list",
+		}, []byte(tc.body))
+		if tc.version != "" {
+			req.Header.Set("Mcp-Protocol-Version", tc.version)
+		}
+
+		if resp := doRaw(t, fixture.handler, req); resp.StatusCode != http.StatusTooManyRequests {
+			t.Errorf("%s with forged listen header: got %d %q, want 429", tc.name, resp.StatusCode, resp.Body)
+		}
+	}
+
 	close(release)
 
 	if err := <-errCh; err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestHTTPGatewayListenSlots(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		fixture := newHTTPFixture(t, httpFixtureOptions{globalSlots: 1, callerSlots: 1})
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		listen := func(streamCtx context.Context, want int) *httptest.ResponseRecorder {
+			t.Helper()
+
+			//nolint:contextcheck // The stream context replaces the request context below.
+			req := fixture.raw(t, http.MethodPost, "/mcp", fixture.workToken, httpTestHost, "", map[string]string{
+				"Mcp-Method": "subscriptions/listen", "Mcp-Protocol-Version": "2026-07-28",
+			}, []byte(`{"jsonrpc":"2.0","id":1,"method":"subscriptions/listen","params":{
+				"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},
+				"notifications":{"toolsListChanged":true}}}`))
+			rec := httptest.NewRecorder()
+
+			go fixture.handler.ServeHTTP(rec, req.WithContext(streamCtx))
+
+			synctest.Wait()
+
+			if rec.Code != want || (want == http.StatusOK && !strings.Contains(rec.Body.String(), "notifications/subscriptions/acknowledged")) {
+				t.Fatalf("listen: got %d %s, want %d", rec.Code, rec.Body, want)
+			}
+
+			return rec
+		}
+
+		// The SDK also opens a stream without the standard method and version headers.
+		legacy := fixture.raw(t, http.MethodPost, "/mcp", fixture.workToken, httpTestHost, "", nil,
+			[]byte(`{"jsonrpc":"2.0","id":1,"method":"subscriptions/listen","params":{"notifications":{"toolsListChanged":true}}}`))
+		rec := httptest.NewRecorder()
+
+		go fixture.handler.ServeHTTP(rec, legacy.WithContext(ctx))
+
+		synctest.Wait()
+
+		if !strings.Contains(rec.Body.String(), "notifications/subscriptions/acknowledged") {
+			t.Fatalf("legacy listen: %d %s", rec.Code, rec.Body)
+		}
+
+		first, disconnect := context.WithCancel(ctx)
+		defer disconnect()
+
+		listen(first, http.StatusOK)
+
+		const capacity = 64
+
+		for range capacity - 2 {
+			listen(ctx, http.StatusOK)
+		}
+
+		listen(ctx, http.StatusTooManyRequests)
+
+		call := fixture.raw(t, http.MethodPost, "/mcp", fixture.workToken, httpTestHost, "", nil,
+			[]byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"accounts_list","arguments":{}}}`))
+		if resp := doRaw(t, fixture.handler, call); resp.StatusCode != http.StatusOK || !strings.Contains(resp.Body, `"work"`) {
+			t.Fatalf("tool call with full listener pool: %d %s", resp.StatusCode, resp.Body)
+		}
+
+		disconnect()
+		synctest.Wait()
+		listen(ctx, http.StatusOK)
+
+		// Let the gateway deadline expire without cancelling the client context.
+		time.Sleep(16 * time.Second)
+		synctest.Wait()
+
+		for range capacity - 1 {
+			listen(ctx, http.StatusOK)
+		}
+
+		replacement := listen(ctx, http.StatusOK)
+
+		if err := fixture.handler.Runtimes()[0].ReloadAccess(access.Snapshot{}); err != nil {
+			t.Fatal(err)
+		}
+
+		time.Sleep(time.Second) // Advance the SDK's notification timer in virtual time.
+		synctest.Wait()
+
+		if !strings.Contains(replacement.Body.String(), "notifications/tools/list_changed") {
+			t.Fatalf("missing tool list change: %s", replacement.Body)
+		}
+	})
 }
 
 func TestHTTPGatewayShutdownAndCancel(t *testing.T) {
@@ -376,7 +493,7 @@ type blockSearch struct {
 }
 
 type httpFixture struct {
-	handler   http.Handler
+	handler   *mcpserver.HTTPGateway
 	host      string
 	workToken string
 	mailToken string
