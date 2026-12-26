@@ -11,7 +11,8 @@ RUN apk add --no-cache ca-certificates tzdata util-linux \
  && addgroup -g 10001 gog \
  && adduser -D -H -u 10001 -G gog gog
 COPY --from=build /out/gog-mcp /usr/local/bin/
-COPY --chmod=0555 deploy/google-mcp/entrypoint.sh /usr/local/bin/gog-mcp-entrypoint
+COPY deploy/google-mcp/entrypoint.sh /usr/local/bin/gog-mcp-entrypoint
+RUN chmod 0555 /usr/local/bin/gog-mcp-entrypoint
 USER 10001:10001
 ENV XDG_CONFIG_HOME=/state GOG_KEYRING_BACKEND=file
 ENTRYPOINT ["/usr/local/bin/gog-mcp-entrypoint"]
