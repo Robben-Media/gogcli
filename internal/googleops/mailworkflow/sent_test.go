@@ -3,6 +3,7 @@ package mailworkflow
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -173,12 +174,12 @@ func TestMixedRecipientsAndSenderAlias(t *testing.T) {
 		t.Run(recipient, func(t *testing.T) {
 			f := sentFixture(t, 72*time.Hour, "Bcc", recipient, "=?utf-8?Q?Fwd=3A_Project_update?=")
 			id := identity()
-			id.Email = "owner@example.org"
+			id.Email = "owner@robbenmedia.com"
 			f.transport.customAlias = true
 			f.transport.verificationStatus = "accepted"
 			in := validRequest()
 			in.From = "alice@example.com"
-			in.To = []string{"Owner <OWNER@example.org>", "alias@example.com"}
+			in.To = []string{"Owner <OWNER@robbenmedia.com>", "alias@example.com"}
 			in.Cc = []string{"Second <second@example.org>"}
 			in.Bcc = []string{"blind+tag@example.org", "alice@example.com"}
 			_, err := send(testContext(t, 5), f, id, SendInput{EmailRequest: in})
@@ -190,7 +191,7 @@ func TestMixedRecipientsAndSenderAlias(t *testing.T) {
 			params := f.transport.search.URL.Query()
 
 			q := params.Get("q")
-			if params.Get("labelIds") != "SENT" || strings.Contains(strings.ToLower(q), "owner@example.org") {
+			if params.Get("labelIds") != "SENT" || strings.Contains(strings.ToLower(q), "owner@robbenmedia.com") {
 				t.Fatalf("wrong search: %s", q)
 			}
 
@@ -202,23 +203,6 @@ func TestMixedRecipientsAndSenderAlias(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-func TestSelfAlertsRemainRepeatable(t *testing.T) {
-	f := newFixture("Signature")
-	f.transport.failurePath = "/messages"
-	in := validRequest()
-
-	in.To = []string{"Me <ALICE@example.com>"}
-	for range 2 {
-		if _, err := send(testContext(t, 2), f, identity(), SendInput{EmailRequest: in}); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	if len(f.transport.requests) != 2 {
-		t.Fatalf("alerts: %v", f.transport.paths)
 	}
 }
 
@@ -384,133 +368,107 @@ func TestNewHitInEitherSearchInvalidatesApproval(t *testing.T) {
 }
 
 func TestRecipientDomainPolicyForBothSends(t *testing.T) {
+	const (
+		sender    = "alert-fixture@RobbenMedia.COM"
+		team      = "copy-fixture@BuiltByRobben.COM"
+		client    = "client@example.org"
+		subdomain = "copy@x.builtbyrobben.com"
+		lookalike = "copy@builtbyrobben.com.example"
+	)
 	for _, mode := range []string{"compose", "draft"} {
-		for _, tc := range []struct{ name, sender, to, copy, prior, subject, hosted, rule string }{
-			{"client with internal copy", "alice@example.com", "client@example.org", "sales@EXAMPLE.com", "sales@example.com", "Different", "example.com", ""},
-			{"same client", "alice@example.com", "client@example.org", "sales@example.com", "client@example.org", "Different", "example.com", "within 48h"},
-			{"subdomain", "alice@example.com", "sales@sub.example.com", "", "sales@sub.example.com", "Different", "example.com", "within 48h"},
-			{"lookalike", "alice@example.com", "sales@notexample.com", "", "sales@notexample.com", "Different", "example.com", "within 48h"},
-			{"internal different topic", "alice@example.com", "sales@example.com", "", "sales@example.com", "Different", "example.com", ""},
-			{"internal same topic", "alice@example.com", "sales@example.com", "", "sales@example.com", "Re: Project update", "example.com", ""},
-			{"public provider", "alice@gmail.com", "sales@gmail.com", "", "sales@gmail.com", "Different", "", "within 48h"},
-			{"no hosted domain", "alice@example.com", "sales@example.com", "", "sales@example.com", "Different", "", "within 48h"},
+		for _, tc := range []struct {
+			name, to, cc, bcc, prior, outside string
+			searchDown                        bool
+		}{
+			{"repeated two-domain alert", sender + ", " + team, "", "", team, "", false},
+			{"repeated alert during search outage", sender + ", " + team, "", "", team, "", true},
+			{"internal copies", sender, team, "blind@robbenmedia.com", team, "", true},
+			{"internal Cc does not block client", client, team, "", team, client, false},
+			{"same client still blocked", client, team, "", client, client, false},
+			{"external Cc", sender, client, team, client, client, false},
+			{"external Bcc", sender, team, client, client, client, false},
+			{"subdomain", subdomain, "", "", subdomain, subdomain, false},
+			{"lookalike", lookalike, "", "", lookalike, lookalike, false},
+			{"prefix lookalike", "copy@notrobbenmedia.com", "", "", "copy@notrobbenmedia.com", "copy@notrobbenmedia.com", false},
+			{"public provider", "copy@gmail.com", "", "", "copy@gmail.com", "copy@gmail.com", false},
 		} {
 			t.Run(mode+"/"+tc.name, func(t *testing.T) {
-				f := sentFixture(t, time.Hour, "To", tc.prior, tc.subject)
-				f.transport.sender = tc.sender
-				f.transport.hosted = tc.hosted
-				id := identity()
-				id.Email = tc.sender
-				id.Subject = "account-sub"
-				var writes int
-				var err error
-
-				if mode == "compose" {
-					in := validRequest()
-
-					in.To = []string{tc.to}
-					if tc.copy != "" {
-						in.Cc = []string{tc.copy}
-					}
-					_, err = send(testContext(t, 8), f, id, SendInput{EmailRequest: in})
-					writes = len(f.transport.requests)
-				} else {
-					m := newDraftMailbox()
-					m.sentReads = *f.transport
-
-					m.raw = "From: " + tc.sender + "\r\nTo: " + tc.to + "\r\n"
-					if tc.copy != "" {
-						m.raw += "Bcc: " + tc.copy + "\r\n"
-					}
-					m.raw += "Subject: Project update\r\n\r\nTest\r\n"
-					digest := reviewDraft(t, m).ContentDigest
-					raw, _ := json.Marshal(sendDraftArgs(digest))
-
-					call, e := Operations(m)[4].Decode(raw)
-					if e != nil {
-						t.Fatal(e)
-					}
-					_, err = call.Run(testContext(t, 8), id)
-					writes = len(m.sent)
-					f.transport = &m.sentReads
-				}
-
-				if tc.rule != "" {
-					if err == nil || !strings.Contains(err.Error(), tc.rule) || writes != 0 || tc.rule == "same subject" && strings.Contains(err.Error(), "within 48h") {
-						t.Fatalf("expected %q, writes=%d error=%v", tc.rule, writes, err)
-					}
-				} else if err != nil || writes != 1 {
-					t.Fatalf("expected one send: writes=%d err=%v", writes, err)
-				}
-
-				for _, q := range f.transport.searches {
-					if tc.copy != "" && strings.Contains(q, "sales@example.com") {
-						t.Fatalf("own address in mixed search: %s", q)
-					}
-
-					if strings.HasPrefix(tc.name, "internal") {
-						t.Fatalf("internal search: %s", q)
-					}
-				}
-			})
-		}
-	}
-}
-
-func TestInternalAlertsBypassSentUntilOutsideCopy(t *testing.T) {
-	for _, mode := range []string{"compose", "draft"} {
-		for _, field := range []string{"internal", "Cc", "Bcc"} {
-			t.Run(mode+"/"+field, func(t *testing.T) {
 				id := identity()
 				id.Subject = "account-sub"
-				f := sentFixture(t, time.Minute, "To", "client@example.org", "Another subject")
-				f.transport.hosted = "example.com"
-				in := validRequest()
-				in.To = []string{"ops@example.com"}
-				in.Cc = []string{"other@example.com"}
-				in.Bcc = []string{"alert@example.com"}
-				next := []string{"client@example.org"}
+				id.Email = sender
+				f := sentFixture(t, 30*time.Second, "To", tc.prior, "Project update")
 
-				switch field {
-				case "Cc":
-					in.Cc = next
-				case "Bcc":
-					in.Bcc = next
-				default:
+				f.transport.sender = sender
+				if tc.searchDown {
 					f.transport.failurePath = "/messages"
 				}
+				in := validRequest()
+				in.To = strings.Split(tc.to, ", ")
 				m := newDraftMailbox()
 				m.sentReads = *f.transport
 
-				m.raw = "From: " + id.Email + "\r\nTo: " + in.To[0] + "\r\nCc: " + in.Cc[0] + "\r\nBcc: " + in.Bcc[0] + "\r\nSubject: " + in.Subject + "\r\n\r\nTest\r\n"
-				if field == "internal" {
-					m.raw = "In-Reply-To: <source@example.com>\r\n" + m.raw
+				m.raw = "From: " + sender + "\r\nTo: " + tc.to + "\r\n"
+				if tc.cc != "" {
+					in.Cc = []string{tc.cc}
+					m.raw += "Cc: " + tc.cc + "\r\n"
 				}
 
-				for range 2 {
+				if tc.bcc != "" {
+					in.Bcc = []string{tc.bcc}
+					m.raw += "Bcc: " + tc.bcc + "\r\n"
+				}
+
+				attempts := 1
+				if tc.outside == "" {
+					attempts = 2
+					m.raw += "In-Reply-To: <source@example.com>\r\n"
+				}
+				m.raw += "Subject: " + in.Subject + "\r\n\r\nTest\r\n"
+				blocked := tc.outside != "" && tc.prior == tc.outside
+
+				for range attempts {
 					var err error
 					if mode == "compose" {
-						_, err = send(testContext(t, 8), f, id, SendInput{EmailRequest: in})
+						_, err = send(testContext(t, 5), f, id, SendInput{EmailRequest: in})
 					} else {
-						_, err = sendStoredDraft(testContext(t, 8), m, id, DraftSendInput{DraftID: "draft-1", ApprovalID: "approval-1", ExpectedContentDigest: reviewDraft(t, m).ContentDigest})
+						_, err = sendStoredDraft(testContext(t, 5), m, id, DraftSendInput{DraftID: "draft-1", ApprovalID: "approval-1", ExpectedContentDigest: reviewDraft(t, m).ContentDigest})
 					}
 
-					if field == "internal" && err != nil {
+					if blocked {
+						if err == nil || !strings.Contains(err.Error(), "within 48h") || !strings.Contains(err.Error(), "same subject") {
+							t.Fatalf("expected both rules: %v", err)
+						}
+					} else if err != nil {
 						t.Fatal(err)
-					}
-
-					if field != "internal" && (err == nil || !strings.Contains(err.Error(), "within 48h")) {
-						t.Fatalf("outside copy: %v", err)
 					}
 				}
 
-				writes := len(f.transport.requests) + len(m.sent)
-				if field == "internal" {
-					if writes != 2 || len(f.transport.searches)+len(m.sentReads.searches) != 0 {
-						t.Fatalf("internal writes=%d", writes)
+				wantWrites := attempts
+				if blocked {
+					wantWrites = 0
+				}
+
+				if writes := len(f.transport.requests) + len(m.sent); writes != wantWrites {
+					t.Fatalf("writes=%d, want %d", writes, wantWrites)
+				}
+
+				searches := slices.Concat(f.transport.searches, m.sentReads.searches)
+				if tc.outside == "" {
+					if len(searches) != 0 {
+						t.Fatalf("internal search: %v", searches)
 					}
-				} else if writes != 0 {
-					t.Fatalf("external writes=%d", writes)
+
+					return
+				}
+
+				if len(searches) != 2 {
+					t.Fatalf("expected two searches: %v", searches)
+				}
+
+				for _, q := range searches {
+					if !strings.Contains(q, tc.outside) || strings.Contains(q, "@builtbyrobben.com\"") || strings.Contains(q, "@robbenmedia.com\"") {
+						t.Fatalf("wrong search: %s", q)
+					}
 				}
 			})
 		}

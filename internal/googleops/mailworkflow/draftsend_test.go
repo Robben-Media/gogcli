@@ -49,7 +49,7 @@ func (m *draftMailbox) RoundTrip(request *http.Request) (*http.Response, error) 
 	status, body := http.StatusNotFound, `{"error":{"code":404}}`
 
 	switch {
-	case request.Method == http.MethodGet && (strings.HasPrefix(request.URL.Path, "/gmail/v1/users/me/messages") || request.URL.Path == "/v1/userinfo"):
+	case request.Method == http.MethodGet && strings.HasPrefix(request.URL.Path, "/gmail/v1/users/me/messages"):
 		return m.sentReads.RoundTrip(request)
 	case request.Method == http.MethodGet && request.URL.Path == "/gmail/v1/users/me/threads/thread-1" && request.URL.Query().Get("format") == "metadata":
 		status, body = http.StatusOK, m.thread

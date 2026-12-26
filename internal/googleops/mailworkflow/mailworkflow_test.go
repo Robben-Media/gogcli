@@ -30,7 +30,7 @@ type fixture struct {
 }
 
 type fakeTransport struct {
-	sender, hosted     string
+	sender             string
 	sentList           string
 	listResponse       func(string) string
 	searches           []string
@@ -92,8 +92,6 @@ func (t *fakeTransport) RoundTrip(request *http.Request) (*http.Response, error)
 	response := "{}"
 
 	switch {
-	case request.URL.Path == "/v1/userinfo":
-		response = fmt.Sprintf(`{"sub":"account-sub","hd":%q}`, t.hosted)
 	case request.URL.Path == "/gmail/v1/users/me/messages":
 		t.search = request
 		q := request.URL.Query().Get("q")

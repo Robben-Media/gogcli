@@ -114,62 +114,30 @@ type replySource struct {
 	received int64
 }
 
-func mailDomain(address string) string {
-	if i := strings.LastIndexByte(address, '@'); i > 0 {
-		return strings.ToLower(address[i+1:])
+// Recipients are parsed mailboxes, lowercased by checkSent. A subdomain
+// or a domain with a similar suffix is still an outside recipient.
+func internalRecipient(email string) bool {
+	i := strings.LastIndexByte(email, '@')
+	if i <= 0 {
+		return false
 	}
 
-	return ""
-}
-
-// A shared suffix alone does not establish an organization. The existing
-// OpenID connection identifies Workspace accounts by their hosted domain.
-// A public mailbox or unrelated sendAs alias gets no domain exemption.
-func internalDomain(ctx context.Context, client *http.Client, account mcpcontract.Identity, sender string, recipients []mailcompose.Address) (string, error) {
-	domain := mailDomain(sender)
-	if domain == "" || account.Subject == "" || domain == "gmail.com" || domain == "googlemail.com" {
-		return "", nil
+	switch email[i+1:] {
+	case "robbenmedia.com", "builtbyrobben.com":
+		return true
+	default:
+		return false
 	}
-
-	for _, addr := range recipients {
-		if strings.EqualFold(addr.Email, account.Email) || mailDomain(addr.Email) != domain {
-			continue
-		}
-
-		if requireBudget(ctx, 2) != nil {
-			return "", sentBudgetExceeded()
-		}
-
-		var info struct {
-			Subject      string `json:"sub"`
-			HostedDomain string `json:"hd"`
-		}
-		if !readMetadata(ctx, client, "https://openidconnect.googleapis.com/v1/userinfo", &info) || info.Subject != account.Subject {
-			return "", checkFailed()
-		}
-
-		if strings.EqualFold(info.HostedDomain, domain) {
-			return domain, nil
-		}
-
-		break
-	}
-
-	return "", nil
 }
 
 // checkSent takes parsed envelope recipients, independent of how the MIME was
 // produced. Use the selected account's non-replaying client for every request.
-func checkSent(ctx context.Context, client *http.Client, account mcpcontract.Identity, sender, subject string, recipients []mailcompose.Address, reply func() (replySource, error), approval *SentApproval) ([]string, error) {
-	domain, err := internalDomain(ctx, client, account, sender, recipients)
-	if err != nil {
-		return nil, err
-	}
+func checkSent(ctx context.Context, client *http.Client, subject string, recipients []mailcompose.Address, reply func() (replySource, error), approval *SentApproval) ([]string, error) {
 	wanted := make(map[string]bool)
 
 	for _, addr := range recipients {
 		email := strings.ToLower(addr.Email)
-		if strings.EqualFold(email, account.Email) {
+		if internalRecipient(email) {
 			continue
 		}
 
@@ -177,9 +145,7 @@ func checkSent(ctx context.Context, client *http.Client, account mcpcontract.Ide
 			return nil, checkFailed()
 		}
 
-		if domain == "" || mailDomain(email) != domain {
-			wanted[email] = true
-		}
+		wanted[email] = true
 	}
 
 	if len(wanted) == 0 {

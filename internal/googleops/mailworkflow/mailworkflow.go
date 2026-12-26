@@ -234,7 +234,7 @@ func send(ctx context.Context, provider mcpcontract.ClientProvider, id mcpcontra
 
 	p := resolved.prepared
 
-	covered, err := checkSent(ctx, client, id, p.Sender.Email, p.Subject, slices.Concat(p.To, p.Cc, p.Bcc),
+	covered, err := checkSent(ctx, client, p.Subject, slices.Concat(p.To, p.Cc, p.Bcc),
 		func() (replySource, error) { return resolved.source, nil }, in.SentApproval)
 	if err != nil {
 		return mcpcontract.Result[SentData]{}, err

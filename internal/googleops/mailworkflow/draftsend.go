@@ -156,12 +156,7 @@ func sendStoredDraft(ctx context.Context, provider mcpcontract.ClientProvider, i
 
 	recipients := stored.content.addresses
 
-	sender := id.Email
-	if from := recipients["From"]; len(from) == 1 {
-		sender = from[0].Email
-	}
-
-	covered, err := checkSent(ctx, client, id, sender, stored.content.subject, slices.Concat(recipients["To"], recipients["Cc"], recipients["Bcc"]),
+	covered, err := checkSent(ctx, client, stored.content.subject, slices.Concat(recipients["To"], recipients["Cc"], recipients["Bcc"]),
 		func() (replySource, error) { return draftReplySource(ctx, api, stored) }, in.SentApproval)
 	if err != nil {
 		return mcpcontract.Result[DraftSentData]{}, err
