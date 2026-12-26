@@ -99,7 +99,7 @@ All curated operations are `SafeRead` (retryable) and bounded. Grants may refere
 - `mail_compose_prepare` (read) renders a formatted mail preview from a verified sending identity with optional signature and reply context.
 - `mail_compose_draft` and `mail_compose_send` (writes) create or send formatted mail with derived reply headers; both have explicit call caps and non-replayable semantics.
 - `docs_create_document`, `slides_create_presentation`, and `sheets_create_spreadsheet` (writes) create structured documents in one to two API calls, never share them, and return the created ID even on partial failure.
-- `tagmanager_publish_version` (write) reads the live container version, then publishes one exact version. The result names both, and publishing the previous path again is the way back. It stops if the live version cannot be read. The raw catalog method `google_tagmanager_accounts_containers_versions_publish` does not record the previous version.
+- `tagmanager_publish_version` (write) publishes one exact version. It needs the reviewed fingerprint and the path of the version that is live now, which is the way back. If another version is live or cannot be read, nothing is published; a repeat answers `already_live`. A container that was never published needs its first publish in Tag Manager. The raw method `google_tagmanager_accounts_containers_versions_publish` has none of these checks.
 
 ## Workflow resources
 

@@ -15,13 +15,19 @@ import (
 
 const versionsPath = "/tagmanager/v2/accounts/1/containers/2/versions"
 
-// container answers like Tag Manager for one container and records publishes.
+// container answers like Tag Manager: a publish that arrives changes what is
+// live, even when its answer is lost.
 type container struct {
-	liveStatus    int
 	live          string
+	liveStatus    int
 	publishStatus int
-	published     string
+	publishBody   string
+	rejects       bool
 	publishes     []string
+}
+
+func versionJSON(id string) string {
+	return `{"path":"accounts/1/containers/2/versions/` + id + `","containerVersionId":"` + id + `","name":"Version ` + id + `","fingerprint":"` + id + `0"}`
 }
 
 func (c *container) HTTPClient(_ context.Context, _ mcpcontract.Identity, opts mcpcontract.CallOptions) (*http.Client, error) {
@@ -38,23 +44,30 @@ func (c *container) RoundTrip(request *http.Request) (*http.Response, error) {
 
 	switch {
 	case request.Method == http.MethodGet && request.URL.Path == versionsPath+":live":
-		status, body = c.liveStatus, c.live
+		status, body = http.StatusOK, versionJSON(c.live)
+		if c.liveStatus != 0 {
+			status, body = c.liveStatus, `{}`
+		}
 	case request.Method == http.MethodPost && request.URL.Path == versionsPath+"/8:publish":
 		c.publishes = append(c.publishes, request.URL.Query().Get("fingerprint"))
-		status, body = c.publishStatus, c.published
+		if !c.rejects {
+			c.live = "8"
+		}
+
+		status, body = http.StatusOK, `{"containerVersion":`+versionJSON("8")+`}`
+		if c.publishStatus != 0 {
+			status = c.publishStatus
+		}
+
+		if c.publishBody != "" {
+			body = c.publishBody
+		}
 	}
 
 	return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: request}, nil
 }
 
-func newContainer() *container {
-	return &container{
-		liveStatus:    http.StatusOK,
-		live:          `{"path":"accounts/1/containers/2/versions/7","containerVersionId":"7","name":"Before","fingerprint":"70"}`,
-		publishStatus: http.StatusOK,
-		published:     `{"containerVersion":{"path":"accounts/1/containers/2/versions/8","containerVersionId":"8","name":"After","fingerprint":"80"}}`,
-	}
-}
+func newContainer() *container { return &container{live: "7"} }
 
 func publish(t *testing.T, c *container, raw string) (PublishData, error) {
 	t.Helper()
@@ -72,7 +85,11 @@ func publish(t *testing.T, c *container, raw string) (PublishData, error) {
 	return out.(mcpcontract.Result[PublishData]).Data, nil
 }
 
-const validPublish = `{"account_id":"acct","version_path":"accounts/1/containers/2/versions/8","expected_fingerprint":"80"}`
+const (
+	livePath     = "accounts/1/containers/2/versions/7"
+	targetPath   = "accounts/1/containers/2/versions/8"
+	validPublish = `{"account_id":"acct","version_path":"` + targetPath + `","expected_fingerprint":"80","expected_live_version":"` + livePath + `"}`
+)
 
 func requireCategory(t *testing.T, err error, want mcpcontract.ErrorCategory) {
 	t.Helper()
@@ -93,78 +110,135 @@ func TestPublishNamesTheVersionItReplaced(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if data.PreviousLiveVersion == nil || data.PreviousLiveVersion.Path != "accounts/1/containers/2/versions/7" || data.PreviousLiveVersion.Name != "Before" {
-		t.Fatalf("previous = %#v", data.PreviousLiveVersion)
+	if data.Outcome != "published" || data.LiveVersion.Path != targetPath || data.CompilerError ||
+		data.PreviousLiveVersion == nil || data.PreviousLiveVersion.Path != livePath || data.PreviousLiveVersion.Name != "Version 7" {
+		t.Fatalf("data = %#v, previous = %#v", data, data.PreviousLiveVersion)
 	}
 
-	if data.PublishedVersion.VersionID != "8" || data.CompilerError || len(c.publishes) != 1 || c.publishes[0] != "80" {
-		t.Fatalf("data = %#v, publishes = %q", data, c.publishes)
-	}
-}
-
-func TestPublishStopsWhenTheLiveVersionCannotBeRead(t *testing.T) {
-	t.Parallel()
-
-	for name, c := range map[string]*container{
-		"denied":   {liveStatus: http.StatusForbidden, live: `{"error":{"code":403}}`},
-		"unnamed":  {liveStatus: http.StatusOK, live: `{}`},
-		"upstream": {liveStatus: http.StatusInternalServerError, live: `{}`},
-	} {
-		if _, err := publish(t, c, validPublish); err == nil {
-			t.Errorf("%s: publish succeeded", name)
-		}
-
-		if len(c.publishes) != 0 {
-			t.Errorf("%s: published without a way back", name)
-		}
+	if len(c.publishes) != 1 || c.publishes[0] != "80" {
+		t.Fatalf("publishes = %q", c.publishes)
 	}
 }
 
-func TestFirstPublishHasNoPreviousVersion(t *testing.T) {
+func TestRepeatAfterALostAnswerDoesNotRenameTheWayBack(t *testing.T) {
 	t.Parallel()
 
 	c := newContainer()
-	c.liveStatus, c.live = http.StatusNotFound, `{"error":{"code":404}}`
+	c.publishStatus, c.publishBody = http.StatusBadGateway, `{}`
+
+	_, err := publish(t, c, validPublish)
+	requireCategory(t, err, mcpcontract.OutcomeUnknown)
+
+	if !strings.Contains(err.Error(), livePath) {
+		t.Fatalf("lost answer does not name the way back: %v", err)
+	}
 
 	data, err := publish(t, c, validPublish)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if data.PreviousLiveVersion != nil || data.PublishedVersion.VersionID != "8" {
-		t.Fatalf("data = %#v", data)
+	if data.Outcome != "already_live" || data.LiveVersion.Path != targetPath || data.PreviousLiveVersion != nil || len(c.publishes) != 1 {
+		t.Fatalf("repeat = %#v, publishes = %d", data, len(c.publishes))
 	}
 }
 
-func TestUnclearPublishStillNamesThePreviousVersionAndIsNotReplayed(t *testing.T) {
+func TestPublishRefusesWhenTheReviewNoLongerHolds(t *testing.T) {
 	t.Parallel()
 
-	for name, change := range map[string]func(*container){
-		"server error": func(c *container) { c.publishStatus, c.published = http.StatusBadGateway, `{}` },
-		"no version":   func(c *container) { c.published = `{}` },
+	for name, tc := range map[string]struct {
+		live, request string
+	}{
+		"somebody else published":   {"9", validPublish},
+		"live version edited since": {"8", strings.Replace(validPublish, `"80"`, `"81"`, 1)},
 	} {
 		c := newContainer()
-		change(c)
+		c.live = tc.live
+		_, err := publish(t, c, tc.request)
+		requireCategory(t, err, mcpcontract.PreconditionFailed)
 
-		_, err := publish(t, c, validPublish)
-		requireCategory(t, err, mcpcontract.OutcomeUnknown)
-
-		if !strings.Contains(err.Error(), "accounts/1/containers/2/versions/7") || len(c.publishes) != 1 {
-			t.Errorf("%s: err = %v, publishes = %d", name, err, len(c.publishes))
+		if len(c.publishes) != 0 {
+			t.Errorf("%s: published anyway", name)
 		}
 	}
 }
 
-func TestPublishAcceptsOnlyOneExactVersion(t *testing.T) {
+func TestPublishStopsWhenTheLiveVersionCannotBeRead(t *testing.T) {
 	t.Parallel()
 
-	for _, path := range []string{"", "accounts/1/containers/2", "accounts/1/containers/2/workspaces/8", "accounts/1/containers/2/versions/8/x", "accounts/1/containers/2/versions/8?x=1", "accounts/1/containers/../versions/8"} {
+	for _, status := range []int{http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError} {
 		c := newContainer()
-		_, err := publish(t, c, `{"account_id":"acct","version_path":"`+path+`","expected_fingerprint":"80"}`)
+		c.liveStatus = status
+
+		if _, err := publish(t, c, validPublish); err == nil || !strings.Contains(err.Error(), "nothing was published") {
+			t.Errorf("HTTP %d: err = %v", status, err)
+		}
+
+		if len(c.publishes) != 0 {
+			t.Errorf("HTTP %d: published without a way back", status)
+		}
+	}
+}
+
+func TestCompilerErrorSaysWhatIsLive(t *testing.T) {
+	t.Parallel()
+
+	const compilerError = `{"compilerError":true}`
+
+	c := newContainer()
+	c.publishBody, c.rejects = compilerError, true
+	_, err := publish(t, c, validPublish)
+	requireCategory(t, err, mcpcontract.UpstreamFailure)
+
+	if !strings.Contains(err.Error(), "still live: "+livePath) {
+		t.Errorf("rejected version: err = %v", err)
+	}
+
+	c = newContainer()
+	c.publishBody = compilerError
+
+	data, err := publish(t, c, validPublish)
+	if err != nil || !data.CompilerError || data.LiveVersion.Path != targetPath || data.PreviousLiveVersion == nil {
+		t.Errorf("published with compiler error: data = %#v, err = %v", data, err)
+	}
+}
+
+func TestUnconfirmedPublishIsUnclear(t *testing.T) {
+	t.Parallel()
+
+	for _, body := range []string{`{}`, `{"containerVersion":` + versionJSON("9") + `}`} {
+		c := newContainer()
+		c.publishBody = body
+		_, err := publish(t, c, validPublish)
+		requireCategory(t, err, mcpcontract.OutcomeUnknown)
+
+		if !strings.Contains(err.Error(), livePath) || len(c.publishes) != 1 {
+			t.Errorf("%s: err = %v, publishes = %d", body, err, len(c.publishes))
+		}
+	}
+}
+
+func TestPublishNeedsExactPathsAndFingerprint(t *testing.T) {
+	t.Parallel()
+
+	for _, change := range [][2]string{
+		{`"80"`, `""`},
+		{livePath, ""},
+		{livePath, "accounts/1/containers/3/versions/7"},
+		{targetPath, ""},
+		{targetPath, "accounts/1/containers/2"},
+		{targetPath, "accounts/1/containers/2/workspaces/8"},
+		{targetPath, targetPath + "/x"},
+		{targetPath, targetPath + "?x=1"},
+		{targetPath, "accounts/1/containers/../versions/8"},
+	} {
+		request := strings.Replace(validPublish, change[0], change[1], 1)
+		c := newContainer()
+		_, err := publish(t, c, request)
 		requireCategory(t, err, mcpcontract.InvalidInput)
 
 		if len(c.publishes) != 0 {
-			t.Errorf("%q was published", path)
+			t.Errorf("%s was published", request)
 		}
 	}
 }

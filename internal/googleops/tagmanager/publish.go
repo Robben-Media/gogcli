@@ -4,11 +4,9 @@ package tagmanager
 
 import (
 	"context"
-	"errors"
-	"net/http"
 	"regexp"
+	"strings"
 
-	gapi "google.golang.org/api/googleapi"
 	"google.golang.org/api/option"
 	tagmanagerapi "google.golang.org/api/tagmanager/v2"
 
@@ -21,12 +19,13 @@ const (
 	liveOperation    = "google_tagmanager_accounts_containers_versions_live"
 )
 
-var versionPathPattern = regexp.MustCompile(`^(accounts/[0-9]+/containers/[0-9]+)/versions/[0-9]+$`)
+var versionPathPattern = regexp.MustCompile(`^accounts/[0-9]+/containers/[0-9]+/versions/[0-9]+$`)
 
 type PublishInput struct {
 	mcpcontract.Selection
 	VersionPath         string `json:"version_path" jsonschema:"Exact version to publish: accounts/{account}/containers/{container}/versions/{version}"`
-	ExpectedFingerprint string `json:"expected_fingerprint,omitempty" jsonschema:"Fingerprint of the reviewed version; Google refuses the publish if the version changed since"`
+	ExpectedFingerprint string `json:"expected_fingerprint" jsonschema:"Fingerprint of the reviewed version; the publish is refused if the version changed since"`
+	ExpectedLiveVersion string `json:"expected_live_version" jsonschema:"Path of the version that is live now, read before the approval. Keep it: it is the way back. The publish is refused if another version is live"`
 }
 
 type Version struct {
@@ -36,10 +35,16 @@ type Version struct {
 	Fingerprint string `json:"fingerprint,omitempty"`
 }
 
+const (
+	outcomePublished   = "published"
+	outcomeAlreadyLive = "already_live"
+)
+
 type PublishData struct {
-	PreviousLiveVersion *Version `json:"previous_live_version" jsonschema:"Version that was live before; publish its path to go back. Null when nothing was live"`
-	PublishedVersion    Version  `json:"published_version"`
-	CompilerError       bool     `json:"compiler_error" jsonschema:"True when Tag Manager reported a compiler error; check which version is live"`
+	Outcome             string   `json:"outcome" jsonschema:"published, or already_live when the requested version was live before this call and nothing was published"`
+	LiveVersion         Version  `json:"live_version"`
+	PreviousLiveVersion *Version `json:"previous_live_version,omitempty" jsonschema:"Version this call replaced; publish it to go back"`
+	CompilerError       bool     `json:"compiler_error,omitempty" jsonschema:"Tag Manager reported a compiler error although live_version is live"`
 }
 
 // Operations returns the Tag Manager publish. It is opt-in (extended catalog)
@@ -53,89 +58,110 @@ func Operations(provider mcpcontract.ClientProvider) []mcpcontract.Operation {
 }
 
 func publishVersion(ctx context.Context, provider mcpcontract.ClientProvider, id mcpcontract.Identity, in PublishInput) (mcpcontract.Result[PublishData], error) {
-	previous, err := liveVersion(ctx, provider, id, versionPathPattern.FindStringSubmatch(in.VersionPath)[1])
+	previous, err := liveVersion(ctx, provider, id, in.VersionPath)
 	if err != nil {
-		return mcpcontract.Result[PublishData]{}, err
+		return mcpcontract.Result[PublishData]{}, notPublished(err)
+	}
+
+	if previous.Path == in.VersionPath && previous.Fingerprint == in.ExpectedFingerprint {
+		return mcpcontract.NewResult(id, PublishData{Outcome: outcomeAlreadyLive, LiveVersion: previous}), nil
+	}
+
+	if previous.Path != in.ExpectedLiveVersion {
+		return mcpcontract.Result[PublishData]{}, &mcpcontract.Error{Category: mcpcontract.PreconditionFailed, Message: "nothing was published: another version is live: " + previous.Path}
 	}
 
 	api, err := service(ctx, provider, id, publishOperation, mcpcontract.NonReplayableWrite)
 	if err != nil {
-		return mcpcontract.Result[PublishData]{}, err
+		return mcpcontract.Result[PublishData]{}, notPublished(err)
 	}
 
-	call := api.Accounts.Containers.Versions.Publish(in.VersionPath).
+	response, err := api.Accounts.Containers.Versions.Publish(in.VersionPath).
+		Fingerprint(in.ExpectedFingerprint).
 		Fields("compilerError,containerVersion(path,containerVersionId,name,fingerprint)").
-		Context(ctx)
-	if in.ExpectedFingerprint != "" {
-		call = call.Fingerprint(in.ExpectedFingerprint)
-	}
-
-	response, err := call.Do()
+		Context(ctx).
+		Do()
 	if err != nil {
 		return mcpcontract.Result[PublishData]{}, withWayBack(native.NativeWritePublicError(err), previous)
 	}
 
-	published := toVersion(response.ContainerVersion)
-	if published == nil {
-		return mcpcontract.Result[PublishData]{}, withWayBack(&mcpcontract.Error{Category: mcpcontract.OutcomeUnknown, Message: "Google returned no published version"}, previous)
+	if response.CompilerError {
+		return afterCompilerError(ctx, provider, id, in, previous)
 	}
 
-	return mcpcontract.NewResult(id, PublishData{
-		PreviousLiveVersion: previous,
-		PublishedVersion:    *published,
-		CompilerError:       response.CompilerError,
-	}), nil
+	published, ok := toVersion(response.ContainerVersion)
+	if !ok || published.Path != in.VersionPath {
+		return mcpcontract.Result[PublishData]{}, withWayBack(&mcpcontract.Error{Category: mcpcontract.OutcomeUnknown, Message: "Google did not confirm the published version"}, previous)
+	}
+
+	return mcpcontract.NewResult(id, PublishData{Outcome: outcomePublished, LiveVersion: published, PreviousLiveVersion: &previous}), nil
 }
 
-// liveVersion returns nil when the container has never been published. Any other
-// failure stops the publish, because the way back would be unknown.
-func liveVersion(ctx context.Context, provider mcpcontract.ClientProvider, id mcpcontract.Identity, containerPath string) (*Version, error) {
-	api, err := service(ctx, provider, id, liveOperation, mcpcontract.SafeRead)
+// afterCompilerError reads what is live, because Tag Manager's answer does not say.
+func afterCompilerError(ctx context.Context, provider mcpcontract.ClientProvider, id mcpcontract.Identity, in PublishInput, previous Version) (mcpcontract.Result[PublishData], error) {
+	live, err := liveVersion(ctx, provider, id, in.VersionPath)
 	if err != nil {
-		return nil, err
+		return mcpcontract.Result[PublishData]{}, withWayBack(&mcpcontract.Error{Category: mcpcontract.OutcomeUnknown, Message: "Tag Manager reported a compiler error and the live version could not be read"}, previous)
 	}
 
-	live, err := api.Accounts.Containers.Versions.Live(containerPath).
+	if live.Path != in.VersionPath {
+		return mcpcontract.Result[PublishData]{}, &mcpcontract.Error{Category: mcpcontract.UpstreamFailure, Message: "Tag Manager reported a compiler error and did not publish the version; still live: " + live.Path}
+	}
+
+	return mcpcontract.NewResult(id, PublishData{Outcome: outcomePublished, LiveVersion: live, PreviousLiveVersion: &previous, CompilerError: true}), nil
+}
+
+// liveVersion fails when nothing is live. Google does not document whether a 404
+// means that or missing access, so a first publish has to be made in Tag Manager.
+func liveVersion(ctx context.Context, provider mcpcontract.ClientProvider, id mcpcontract.Identity, versionPath string) (Version, error) {
+	api, err := service(ctx, provider, id, liveOperation, mcpcontract.SafeRead)
+	if err != nil {
+		return Version{}, err
+	}
+
+	live, err := api.Accounts.Containers.Versions.Live(containerPath(versionPath)).
 		Fields("path,containerVersionId,name,fingerprint").
 		Context(ctx).
 		Do()
-
-	var apiErr *gapi.Error
-	if errors.As(err, &apiErr) && apiErr.Code == http.StatusNotFound {
-		return nil, nil //nolint:nilnil // No live version is a valid answer, not a failure.
-	}
-
 	if err != nil {
-		return nil, native.NativePublicError(err)
+		return Version{}, native.NativePublicError(err)
 	}
 
-	version := toVersion(live)
-	if version == nil {
-		return nil, &mcpcontract.Error{Category: mcpcontract.UpstreamFailure, Message: "Google did not name the live version; nothing was published"}
+	version, ok := toVersion(live)
+	if !ok {
+		return Version{}, &mcpcontract.Error{Category: mcpcontract.UpstreamFailure, Message: "Google did not name the live version"}
 	}
 
 	return version, nil
 }
 
-func toVersion(version *tagmanagerapi.ContainerVersion) *Version {
+func toVersion(version *tagmanagerapi.ContainerVersion) (Version, bool) {
 	if version == nil || version.Path == "" || version.ContainerVersionId == "" {
-		return nil
+		return Version{}, false
 	}
 
-	return &Version{Path: version.Path, VersionID: version.ContainerVersionId, Name: version.Name, Fingerprint: version.Fingerprint}
+	return Version{Path: version.Path, VersionID: version.ContainerVersionId, Name: version.Name, Fingerprint: version.Fingerprint}, true
 }
 
-func withWayBack(failure *mcpcontract.Error, previous *Version) error {
+func notPublished(err error) error {
+	failure := native.NativePublicError(err)
+
+	return &mcpcontract.Error{Category: failure.Category, Message: "nothing was published: " + failure.Message, Retryable: failure.Retryable}
+}
+
+func withWayBack(failure *mcpcontract.Error, previous Version) error {
 	if failure.Category != mcpcontract.OutcomeUnknown {
 		return failure
 	}
 
-	message := failure.Message + "; nothing was live before"
-	if previous != nil {
-		message = failure.Message + "; live before: " + previous.Path
-	}
+	return &mcpcontract.Error{Category: failure.Category, Message: failure.Message + "; live before: " + previous.Path, Retryable: false}
+}
 
-	return &mcpcontract.Error{Category: failure.Category, Message: message, Retryable: false}
+// containerPath expects a path that versionPathPattern accepted.
+func containerPath(versionPath string) string {
+	container, _, _ := strings.Cut(versionPath, "/versions/")
+
+	return container
 }
 
 func service(ctx context.Context, provider mcpcontract.ClientProvider, id mcpcontract.Identity, operation string, retry mcpcontract.RetryClass) (*tagmanagerapi.Service, error) {
@@ -153,8 +179,18 @@ func service(ctx context.Context, provider mcpcontract.ClientProvider, id mcpcon
 }
 
 func validatePublish(in PublishInput) error {
-	if !versionPathPattern.MatchString(in.VersionPath) {
-		return mcpcontract.Invalid("version_path must be accounts/{account}/containers/{container}/versions/{version}") //nolint:wrapcheck // Typed public contract error.
+	for _, path := range []string{in.VersionPath, in.ExpectedLiveVersion} {
+		if !versionPathPattern.MatchString(path) {
+			return mcpcontract.Invalid("version_path and expected_live_version must be accounts/{account}/containers/{container}/versions/{version}") //nolint:wrapcheck // Typed public contract error.
+		}
+	}
+
+	if containerPath(in.VersionPath) != containerPath(in.ExpectedLiveVersion) {
+		return mcpcontract.Invalid("both versions must belong to the same container") //nolint:wrapcheck // Typed public contract error.
+	}
+
+	if in.ExpectedFingerprint == "" {
+		return mcpcontract.Invalid("expected_fingerprint is required") //nolint:wrapcheck // Typed public contract error.
 	}
 
 	return nil
