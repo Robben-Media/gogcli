@@ -27,6 +27,8 @@ const (
 // draftMailbox behaves like Gmail for one stored draft: drafts.send delivers the
 // supplied message.raw when there is one, and otherwise whatever is stored then.
 type draftMailbox struct {
+	sentReads    fakeTransport
+	thread       string
 	raw          string
 	threadID     string
 	editAfterGet string
@@ -47,6 +49,10 @@ func (m *draftMailbox) RoundTrip(request *http.Request) (*http.Response, error) 
 	status, body := http.StatusNotFound, `{"error":{"code":404}}`
 
 	switch {
+	case request.Method == http.MethodGet && strings.HasPrefix(request.URL.Path, "/gmail/v1/users/me/messages"):
+		return m.sentReads.RoundTrip(request)
+	case request.Method == http.MethodGet && request.URL.Path == "/gmail/v1/users/me/threads/thread-1" && request.URL.Query().Get("format") == "metadata":
+		status, body = http.StatusOK, m.thread
 	case request.Method == http.MethodGet && request.URL.Path == "/gmail/v1/users/me/drafts/draft-1" && request.URL.Query().Get("format") == "raw":
 		m.reads++
 		status, body = http.StatusOK, fmt.Sprintf(`{"id":"draft-1","message":{"id":"stored-1","threadId":%q,"raw":%q}}`, m.threadID, base64.URLEncoding.EncodeToString([]byte(m.raw)))
@@ -105,7 +111,7 @@ func newDraftMailbox() *draftMailbox {
 	return &draftMailbox{raw: approvedDraft, threadID: "thread-1"}
 }
 
-func runDraftOperation(t *testing.T, mailbox *draftMailbox, name string, args map[string]string) (any, error) {
+func runDraftOperation(t *testing.T, mailbox *draftMailbox, name string, args any) (any, error) {
 	t.Helper()
 
 	raw, err := json.Marshal(args)
@@ -527,13 +533,19 @@ func TestDraftSendLeavesATraceBeforeAndAfter(t *testing.T) {
 		digest string
 		want   []string
 	}{
-		"sent":    {want: []string{"mail draft send requested", "mail draft sent"}},
-		"unclear": {status: http.StatusBadGateway, want: []string{"mail draft send requested"}},
-		"changed": {digest: strings.Repeat("a", digestHexLength), want: []string{"mail draft send requested"}},
+		"guard stop": {want: []string{"mail draft send requested"}},
+		"sent":       {want: []string{"mail draft send requested", "mail draft sent"}},
+		"unclear":    {status: http.StatusBadGateway, want: []string{"mail draft send requested"}},
+		"changed":    {digest: strings.Repeat("a", digestHexLength), want: []string{"mail draft send requested"}},
 	} {
 		mailbox := newDraftMailbox()
 		digest := reviewDraft(t, mailbox).ContentDigest
+
 		mailbox.sendStatus = tc.status
+		if name == "guard stop" {
+			mailbox.sentReads.sentList = `{"messages":[{"id":"prior"}]}`
+			mailbox.sentReads.sentMetadata = map[string]string{"/gmail/v1/users/me/messages/prior": `{"id":"prior","internalDate":"1000","payload":{"headers":[{"name":"To","value":"bob@example.com"},{"name":"Subject","value":"Café plan"}]}}`}
+		}
 
 		if tc.digest != "" {
 			digest = tc.digest
@@ -542,7 +554,15 @@ func TestDraftSendLeavesATraceBeforeAndAfter(t *testing.T) {
 		var output bytes.Buffer
 
 		mailbox.audit = slog.New(slog.NewJSONHandler(&output, nil))
-		_, _ = runDraftOperation(t, mailbox, "mail_draft_send", sendDraftArgs(digest))
+
+		_, err := runDraftOperation(t, mailbox, "mail_draft_send", sendDraftArgs(digest))
+		if name == "guard stop" {
+			requireSafeError(t, err, mcpcontract.PreconditionFailed)
+
+			if len(mailbox.sent) != 0 || strings.Contains(output.String(), "message_id") {
+				t.Fatalf("guard refusal looked like success: %s", output.String())
+			}
+		}
 
 		var messages []string
 
@@ -586,5 +606,68 @@ func TestDraftSendSaysWhenNothingWasSent(t *testing.T) {
 		if !strings.Contains(err.Error(), want.message) || len(mailbox.sent) != 0 {
 			t.Errorf("HTTP %d: err = %v, sent = %d", status, err, len(mailbox.sent))
 		}
+	}
+}
+
+func TestStoredDraftChecksRealEnvelopeBeforeSending(t *testing.T) {
+	for _, addr := range []string{"bob@example.com", "carol@example.com", "dave@example.com"} {
+		t.Run(addr, func(t *testing.T) {
+			m := newDraftMailbox()
+			m.sentReads = *sentFixture(t, 72*time.Hour, "To", addr, "Re: Café plan").transport
+			digest := reviewDraft(t, m).ContentDigest
+			_, err := runDraftOperation(t, m, "mail_draft_send", sendDraftArgs(digest))
+			requireSafeError(t, err, mcpcontract.PreconditionFailed)
+
+			if len(m.sent) != 0 || !strings.Contains(err.Error(), "same subject") || !strings.Contains(m.sentReads.search.URL.Query().Get("q"), addr) {
+				t.Fatalf("draft check %v: %v", m.sent, err)
+			}
+			args := map[string]any{
+				"account_id": "account-1", "draft_id": "draft-1", "approval_id": "approval-1", "expected_content_digest": digest,
+				"sent_approval": map[string]any{"message_ids": []string{"m1"}, "approval_ref": "D-0123"},
+			}
+
+			addMatches(&fixture{transport: &m.sentReads}, 2)
+			_, err = runDraftOperation(t, m, "mail_draft_send", args)
+			requireSafeError(t, err, mcpcontract.PreconditionFailed)
+
+			if len(m.sent) != 0 || !strings.Contains(err.Error(), "m2") {
+				t.Fatalf("unnamed match %v: %v", m.sent, err)
+			}
+			args["sent_approval"] = map[string]any{"message_ids": []string{"m1", "m2"}, "approval_ref": "D-0123"}
+			out, err := runDraftOperation(t, m, "mail_draft_send", args)
+
+			receipt, _ := json.Marshal(out)
+			if err != nil || len(m.sent) != 1 || m.sent[0] != approvedDraft || !bytes.Contains(receipt, []byte(`"message_ids":["m1","m2"]`)) || !bytes.Contains(receipt, []byte(`"approval_ref":"D-0123"`)) || !bytes.Contains(receipt, []byte(`"approval_id":"approval-1"`)) {
+				t.Fatalf("send result: %s %v", receipt, err)
+			}
+		})
+	}
+}
+
+func TestStoredReplyChecksSourceInDraftThread(t *testing.T) {
+	for _, tc := range []struct {
+		name, source string
+		pass         bool
+	}{
+		{"verified", "<earlier@example.org>", true},
+		{"unrelated", "<another@example.org>", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newDraftMailbox()
+			m.raw = "In-Reply-To: <earlier@example.org>\r\n" + approvedDraft
+			m.sentReads = *sentFixture(t, 96*time.Hour, "Cc", "dave@example.com", "Café plan").transport
+			const path = "/gmail/v1/users/me/messages/m1"
+			m.sentReads.sentMetadata[path] = strings.Replace(m.sentReads.sentMetadata[path], `"id":"m1"`, `"id":"m1","threadId":"thread-1"`, 1)
+			m.thread = fmt.Sprintf(`{"id":"thread-1","messages":[{"threadId":"thread-1","internalDate":"%d","payload":{"headers":[{"name":"Message-ID","value":%q}]}}]}`, now().Add(-72*time.Hour).UnixMilli(), tc.source)
+
+			_, err := runDraftOperation(t, m, "mail_draft_send", sendDraftArgs(reviewDraft(t, m).ContentDigest))
+			if tc.pass {
+				if err != nil || len(m.sent) != 1 {
+					t.Fatalf("reply: %v", err)
+				}
+			} else if err == nil || len(m.sent) != 0 {
+				t.Fatal("unverified source exempted prior mail")
+			}
+		})
 	}
 }

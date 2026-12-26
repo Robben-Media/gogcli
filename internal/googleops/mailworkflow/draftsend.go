@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"log/slog"
 	"regexp"
+	"slices"
 	"strings"
 
 	gmailapi "google.golang.org/api/gmail/v1"
@@ -34,6 +35,7 @@ type DraftReviewInput struct {
 }
 
 type DraftSendInput struct {
+	SentApproval *SentApproval `json:"sent_approval,omitempty" jsonschema:"Name every approved Sent match and its approval reference. The check runs again. This assertion is never proof of human approval."`
 	mcpcontract.Selection
 	DraftID               string `json:"draft_id"`
 	ApprovalID            string `json:"approval_id" jsonschema:"ID of the message or record in which a person approved this draft; required. 8 to 200 letters, digits or : . _ - without spaces. It is logged and returned for later comparison; the server cannot verify it"`
@@ -78,11 +80,12 @@ type DraftAttachment struct {
 }
 
 type DraftSentData struct {
-	DraftID       string `json:"draft_id"`
-	MessageID     string `json:"message_id"`
-	ThreadID      string `json:"thread_id,omitempty"`
-	ContentDigest string `json:"content_digest"`
-	ApprovalID    string `json:"approval_id"`
+	SentApproval  *SentApproval `json:"sent_approval,omitempty"`
+	DraftID       string        `json:"draft_id"`
+	MessageID     string        `json:"message_id"`
+	ThreadID      string        `json:"thread_id,omitempty"`
+	ContentDigest string        `json:"content_digest"`
+	ApprovalID    string        `json:"approval_id"`
 }
 
 type storedDraft struct {
@@ -141,9 +144,22 @@ func sendStoredDraft(ctx context.Context, provider mcpcontract.ClientProvider, i
 		return mcpcontract.Result[DraftSentData]{}, notSent(err)
 	}
 
-	api, err := service(ctx, provider, id, draftSendOperation)
+	client, err := mailClient(ctx, provider, id, draftSendOperation)
 	if err != nil {
 		return mcpcontract.Result[DraftSentData]{}, notSent(err)
+	}
+
+	api, err := gmailService(ctx, client)
+	if err != nil {
+		return mcpcontract.Result[DraftSentData]{}, notSent(err)
+	}
+
+	recipients := stored.content.addresses
+
+	covered, err := checkSent(ctx, client, stored.content.subject, slices.Concat(recipients["To"], recipients["Cc"], recipients["Bcc"]),
+		func() (replySource, error) { return draftReplySource(ctx, api, stored) }, in.SentApproval)
+	if err != nil {
+		return mcpcontract.Result[DraftSentData]{}, err
 	}
 
 	// Sending by ID alone would deliver whatever the draft holds at that moment.
@@ -170,7 +186,60 @@ func sendStoredDraft(ctx context.Context, provider mcpcontract.ClientProvider, i
 		ThreadID:      sent.ThreadId,
 		ContentDigest: stored.digest,
 		ApprovalID:    in.ApprovalID,
+		SentApproval:  in.SentApproval.receipt(covered),
 	}), nil
+}
+
+// The stored MIME uses an RFC Message-ID, not the Gmail ID used by compose.
+// Only a unique match in the actual draft thread grants the reply exception.
+func draftReplySource(ctx context.Context, api *gmailapi.Service, stored storedDraft) (replySource, error) {
+	threadID := stored.message.ThreadId
+	var parent string
+
+	for _, h := range stored.content.headers {
+		if strings.EqualFold(h.Name, "In-Reply-To") {
+			if parent != "" || !messageIDPattern.MatchString(h.Value) {
+				return replySource{}, nil
+			}
+			parent = h.Value
+		}
+	}
+
+	if parent == "" || blank(threadID) {
+		return replySource{}, nil
+	}
+
+	if requireBudget(ctx, 2) != nil {
+		return replySource{}, sentBudgetExceeded()
+	}
+
+	thread, err := api.Users.Threads.Get("me", threadID).Format("metadata").MetadataHeaders("Message-ID").
+		Fields("id,messages(threadId,internalDate,payload(headers))").Context(ctx).Do()
+	if err != nil || thread == nil || thread.Id != threadID || len(thread.Messages) == 0 {
+		return replySource{}, checkFailed()
+	}
+	var source replySource
+
+	for _, msg := range thread.Messages {
+		if msg == nil || msg.ThreadId != threadID || msg.Payload == nil {
+			return replySource{}, checkFailed()
+		}
+
+		for _, h := range msg.Payload.Headers {
+			if h == nil {
+				return replySource{}, checkFailed()
+			}
+
+			if strings.EqualFold(h.Name, "Message-ID") && strings.TrimSpace(h.Value) == parent {
+				if source.threadID != "" || msg.InternalDate <= 0 {
+					return replySource{}, checkFailed()
+				}
+				source = replySource{threadID: threadID, received: msg.InternalDate}
+			}
+		}
+	}
+
+	return source, nil
 }
 
 // notSent marks a failure that happened before Gmail was asked to send.
@@ -251,6 +320,10 @@ func validateDraftSend(in DraftSendInput) error {
 
 	if in.ExpectedContentDigest == "" {
 		return invalid("expected_content_digest is required")
+	}
+
+	if err := validateSentApproval(in.SentApproval); err != nil {
+		return err
 	}
 
 	return validateExpectedDigest(in.ExpectedContentDigest)
