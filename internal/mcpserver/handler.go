@@ -132,6 +132,10 @@ func writeResultUnknown(out any, message string) error {
 		message += " resource_id=" + resourceID + "."
 	}
 
+	for _, version := range changedVersions(out) {
+		message += " " + version + "."
+	}
+
 	return &mcpcontract.Error{Category: mcpcontract.OutcomeUnknown, Message: message, Retryable: false}
 }
 
@@ -164,6 +168,38 @@ func writeIdentity(out any) (accountID, resourceID string) {
 	}
 
 	return accountID, resourceID
+}
+
+// changedVersions keeps the way back in an error that replaces a publish result.
+func changedVersions(out any) []string {
+	data, err := json.Marshal(out)
+	if err != nil {
+		return nil
+	}
+
+	var envelope struct {
+		Data map[string]json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(data, &envelope); err != nil {
+		return nil
+	}
+
+	var versions []string
+
+	for _, key := range []string{"live_version", "previous_live_version"} {
+		var version struct {
+			Path any `json:"path"`
+		}
+		if err := json.Unmarshal(envelope.Data[key], &version); err != nil {
+			continue
+		}
+
+		if path := boundedIdentity(version.Path); path != "" {
+			versions = append(versions, key+"="+path)
+		}
+	}
+
+	return versions
 }
 
 func boundedIdentity(value any) string {

@@ -1,6 +1,7 @@
 package mcpserver
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -40,5 +41,23 @@ func TestPublicErrorMapsGoogleAPIStatuses(t *testing.T) {
 				t.Fatalf("leaked details: %q", got.Message)
 			}
 		})
+	}
+}
+
+func TestReplacedPublishResultStillNamesBothVersions(t *testing.T) {
+	t.Parallel()
+
+	out := json.RawMessage(`{"account_id":"acct","data":{"live_version":{"path":"accounts/1/containers/2/versions/9","name":"long"},"previous_live_version":{"path":"accounts/1/containers/2/versions/8"}}}`)
+
+	for name, err := range map[string]error{"too large": oversizedResultError(true, out), "not encoded": encodeResultError(true, out)} {
+		for _, want := range []string{" live_version=accounts/1/containers/2/versions/9.", " previous_live_version=accounts/1/containers/2/versions/8."} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("%s: err = %v, want %q", name, err, want)
+			}
+		}
+	}
+
+	if err := oversizedResultError(true, json.RawMessage(`{"account_id":"acct","data":{"id":"x"}}`)); strings.Contains(err.Error(), "live_version") {
+		t.Errorf("other write: err = %v", err)
 	}
 }
