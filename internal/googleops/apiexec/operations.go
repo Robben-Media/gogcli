@@ -25,6 +25,7 @@ const (
 	maxResponseBytes = 8 << 20
 	maxRequestBytes  = 8 << 20
 	schemeHTTPS      = "https"
+	keyEventDeleteID = "analyticsadmin.properties.keyEvents.delete"
 )
 
 func invalid(message string) error {
@@ -253,7 +254,23 @@ func (op *apiOperation) run(ctx context.Context, id mcpcontract.Identity, prepar
 	}
 	defer resp.Body.Close()
 
-	return readResult(id, op.def.Retry, resp)
+	result, err := readResult(id, op.def.Retry, resp)
+	if err != nil {
+		return nil, err
+	}
+
+	// Google answers a key-event delete with an empty object, which does not say
+	// what changed.
+	if op.method.ID == keyEventDeleteID && string(result.Data) == "{}" {
+		deleted, marshalErr := json.Marshal(map[string]any{"name": prepared.path["name"], "deleted": true})
+		if marshalErr != nil {
+			return nil, writeUnknown()
+		}
+
+		result.Data = deleted
+	}
+
+	return result, nil
 }
 
 func mapDoError(err error, retry mcpcontract.RetryClass) error {

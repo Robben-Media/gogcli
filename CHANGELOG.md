@@ -17,6 +17,7 @@ Current capabilities of the native Google MCP server (`gog-mcp`). This section d
 - Compact discovery (`--discovery=compact`): `capabilities_search`, `capabilities_describe`, and `capabilities_execute` gateways, so clients discover granted operations on demand.
 - Extended API catalog (`--api-catalog`, requires compact discovery): 1,108 pinned Google discovery methods across 29 services executed as JSON REST, plus Business Profile account/location list reads and an exact `businessprofile_get_location` read. Business Profile has no write operation; `businessprofile.ForbiddenUpdateMask` rejects update masks that touch the business name, address or phone numbers, wildcards and empty masks, and any future write must call it. Catalog access follows the same grants as everything else; media upload/download transports are excluded.
 - Guided authoring workflows: formatted mail prepare/draft/send, and structured creation for Docs, Slides, and Sheets, each with explicit call caps.
+- Deleting an Analytics key event now returns `name` and `deleted` instead of an empty object, so the result says what changed. Creating and updating one already return the key event. Refs #271.
 - Five read-only workflow recipe resources (`gog://workflows/v1/{mail,documents,calendar,reporting,sheets}`). Resources, not native MCP Skills.
 
 ### Media
