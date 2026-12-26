@@ -25,6 +25,9 @@ func (op *apiOperation) deleteKeyEvent(ctx context.Context, id mcpcontract.Ident
 	event, err := op.readKeyEvent(ctx, id, prepared.path)
 	if err != nil {
 		failure := publicFailure(err)
+		if failure.Category == mcpcontract.NotFound {
+			return nil, &mcpcontract.Error{Category: failure.Category, Message: "key event not found; this call deleted nothing, but the event may already have been deleted"}
+		}
 
 		return nil, &mcpcontract.Error{Category: failure.Category, Message: "nothing was deleted: " + failure.Message, Retryable: failure.Retryable}
 	}
@@ -62,9 +65,10 @@ func (op *apiOperation) readKeyEvent(ctx context.Context, id mcpcontract.Identit
 	}
 
 	var event struct {
-		Name string `json:"name"`
+		Name      string `json:"name"`
+		EventName string `json:"eventName"` //nolint:tagliatelle // Google's field name.
 	}
-	if err := json.Unmarshal(result.Data, &event); err != nil || event.Name != path["name"] {
+	if err := json.Unmarshal(result.Data, &event); err != nil || event.Name != path["name"] || event.EventName == "" {
 		return nil, &mcpcontract.Error{Category: mcpcontract.UpstreamFailure, Message: "Google did not return the key event"}
 	}
 

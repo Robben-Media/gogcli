@@ -170,9 +170,9 @@ func TestKeyEventDeleteStopsWhenTheEventCannotBeRead(t *testing.T) {
 	t.Parallel()
 
 	for name, store := range map[string]*keyEventStore{
-		"missing":  {getStatus: http.StatusNotFound, getBody: `{}`},
 		"denied":   {getStatus: http.StatusForbidden, getBody: `{}`},
 		"empty":    {getStatus: http.StatusOK, getBody: `{}`},
+		"nameless": {getStatus: http.StatusOK, getBody: `{"name":"properties/1/keyEvents/2"}`},
 		"another":  {getStatus: http.StatusOK, getBody: `{"name":"properties/1/keyEvents/3","eventName":"x"}`},
 		"unparsed": {getStatus: http.StatusOK, getBody: `oops`},
 	} {
@@ -183,6 +183,19 @@ func TestKeyEventDeleteStopsWhenTheEventCannotBeRead(t *testing.T) {
 		if store.deletes != 0 {
 			t.Errorf("%s: deleted without a record", name)
 		}
+	}
+}
+
+// Google finds nothing when an earlier delete worked but its answer was lost.
+func TestRepeatedKeyEventDeleteSaysItMayAlreadyBeGone(t *testing.T) {
+	t.Parallel()
+
+	store := &keyEventStore{getStatus: http.StatusNotFound, getBody: `{}`}
+	_, err := deleteKeyEvent(t, store)
+
+	var typed *mcpcontract.Error
+	if !errors.As(err, &typed) || typed.Category != mcpcontract.NotFound || !strings.Contains(typed.Message, "may already have been deleted") || store.deletes != 0 {
+		t.Fatalf("err = %v, deletes = %d", err, store.deletes)
 	}
 }
 
