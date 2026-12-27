@@ -292,6 +292,7 @@ func TestSentBudgetSeparateFromReadFailure(t *testing.T) {
 
 		_, err := send(testContext(t, 5), f, identity(), SendInput{EmailRequest: validRequest()})
 		requireSafeError(t, err, mcpcontract.BudgetExhausted)
+
 		if len(f.transport.writeBody) != 0 {
 			t.Fatal("sent despite exhausted budget")
 		}
@@ -547,6 +548,25 @@ func TestRecipientDomainPolicyForBothSends(t *testing.T) {
 					}
 				}
 			})
+		}
+	}
+}
+
+func TestBlankRecipientHeaders(t *testing.T) {
+	for _, value := range []string{"bob@example.com", ""} {
+		f := sentFixture(t, 72*time.Hour, "To", value, "Project update")
+		const path = "/gmail/v1/users/me/messages/m1"
+		f.transport.sentMetadata[path] = strings.Replace(f.transport.sentMetadata[path], `{"name":"Subject"`, `{"name":"Cc","value":" "},{"name":"Bcc","value":""},{"name":"Subject"`, 1)
+		_, err := send(testContext(t, 5), f, identity(), SendInput{EmailRequest: validRequest()})
+		requireSafeError(t, err, mcpcontract.PreconditionFailed)
+
+		want := "same subject"
+		if value == "" {
+			want = "Sent check failed"
+		}
+
+		if !strings.Contains(err.Error(), want) || len(f.transport.writeBody) > 0 {
+			t.Errorf("To %q: want %q without a write, got %v", value, want, err)
 		}
 	}
 }

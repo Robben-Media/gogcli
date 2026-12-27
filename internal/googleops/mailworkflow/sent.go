@@ -276,6 +276,10 @@ func sentMatch(msg *gmailapi.Message, wanted map[string]bool, normalized string,
 			}
 			prior, hasSubject = decoded, true
 		case "to", "cc", "bcc":
+			if blank(h.Value) {
+				continue
+			}
+
 			addresses, err := parser.ParseList(h.Value)
 			if err != nil {
 				return "", checkFailed()
