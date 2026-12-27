@@ -665,8 +665,8 @@ func TestStoredReplyChecksSourceInDraftThread(t *testing.T) {
 				if err != nil || len(m.sent) != 1 {
 					t.Fatalf("reply: %v", err)
 				}
-			} else if err == nil || len(m.sent) != 0 {
-				t.Fatal("unverified source exempted prior mail")
+			} else if err == nil || len(m.sent) != 0 || !strings.Contains(err.Error(), "same subject") || !strings.Contains(err.Error(), "m1 ") {
+				t.Fatalf("expected same subject refusal for m1, got %v", err)
 			}
 		})
 	}

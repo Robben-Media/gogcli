@@ -291,8 +291,9 @@ func TestSentBudgetSeparateFromReadFailure(t *testing.T) {
 		f.transport.sentList = page
 
 		_, err := send(testContext(t, 5), f, identity(), SendInput{EmailRequest: validRequest()})
-		if err == nil || !strings.Contains(err.Error(), "budget") || len(f.transport.writeBody) != 0 {
-			t.Errorf("need budget explanation without send: %v", err)
+		requireSafeError(t, err, mcpcontract.BudgetExhausted)
+		if len(f.transport.writeBody) != 0 {
+			t.Fatal("sent despite exhausted budget")
 		}
 	}
 }
