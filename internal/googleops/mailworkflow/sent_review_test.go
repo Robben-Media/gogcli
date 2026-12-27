@@ -15,10 +15,11 @@ import (
 
 // Exercise the wire contract, including the strict input decoder and the
 // operation's audit logger, for both ways to send.
-func runReviewedSend(t *testing.T, mode string, f *fixture, log *bytes.Buffer, review map[string]any) (any, error) {
+func runReviewedSend(t *testing.T, mode string, f *fixture, audit *bytes.Buffer, review map[string]any) (any, error) {
 	t.Helper()
 
-	logger := slog.New(slog.NewJSONHandler(log, nil))
+	logger := slog.New(slog.NewJSONHandler(audit, nil))
+
 	if mode == "draft" {
 		m := newDraftMailbox()
 		m.sentReads = *f.transport
@@ -27,18 +28,20 @@ func runReviewedSend(t *testing.T, mode string, f *fixture, log *bytes.Buffer, r
 			"account_id": "account-1", "draft_id": "draft-1", "approval_id": "approval-1",
 			"expected_content_digest": reviewDraft(t, m).ContentDigest, "sent_approval": review,
 		}
+
 		out, err := runDraftOperation(t, m, "mail_draft_send", args)
 		if (err != nil && len(m.sent) != 0) || (err == nil && len(m.sent) != 1) {
 			t.Fatalf("draft writes=%d err=%v", len(m.sent), err)
 		}
 
-		return out, err //nolint:wrapcheck // Preserve the operation error for the test.
+		return out, err
 	}
 
 	args := map[string]any{
 		"account_id": "account-1", "to": []string{"bob@example.com"}, "subject": "Project update",
 		"content": map[string]string{"format": "plain", "plain": "Test"}, "sent_approval": review,
 	}
+
 	raw, err := json.Marshal(args)
 	if err != nil {
 		t.Fatal(err)
@@ -76,17 +79,18 @@ func TestSentReviewInput(t *testing.T) {
 		} {
 			t.Run(mode+"/"+tc.name, func(t *testing.T) {
 				f := sentFixture(t, time.Hour, "To", "bob@example.com", "Prior")
+
 				if tc.fields["message_ids"] == nil {
 					tc.fields["message_ids"] = []string{"m1"}
 				}
 
-				var log bytes.Buffer
+				var audit bytes.Buffer
 
-				out, err := runReviewedSend(t, mode, f, &log, tc.fields)
+				out, err := runReviewedSend(t, mode, f, &audit, tc.fields)
 				if !tc.pass {
 					requireSafeError(t, err, mcpcontract.InvalidInput)
 
-					if log.Len() != 0 || len(f.transport.requests) != 0 {
+					if audit.Len() != 0 || len(f.transport.requests) != 0 {
 						t.Fatal("invalid input reached the send operation")
 					}
 
@@ -112,6 +116,7 @@ func TestSentReviewAudit(t *testing.T) {
 				if outcome == "refused" {
 					addMatches(f, 2)
 				}
+
 				review := map[string]any{
 					"message_ids": []string{"m1"}, "reason": "private-reason@example.org", "approval_ref": "private-ref@example.org",
 				}
@@ -123,12 +128,12 @@ func TestSentReviewAudit(t *testing.T) {
 					review["approval_ref"] = "private-ref@example.org\r\nforged"
 				}
 
-				var log bytes.Buffer
+				var audit bytes.Buffer
 
-				out, err := runReviewedSend(t, mode, f, &log, review)
+				out, err := runReviewedSend(t, mode, f, &audit, review)
 				for _, secret := range []string{"@", "private-", "forged", "Secret subject", "Project update", "approval_ref"} {
-					if strings.Contains(log.String(), secret) {
-						t.Fatalf("free text leaked: %s", log.String())
+					if strings.Contains(audit.String(), secret) {
+						t.Fatalf("free text leaked: %s", audit.String())
 					}
 				}
 
@@ -145,11 +150,11 @@ func TestSentReviewAudit(t *testing.T) {
 					return
 				}
 
-				if log.Len() == 0 {
+				if audit.Len() == 0 {
 					t.Fatal("missing audit line")
 				}
 
-				for line := range strings.Lines(log.String()) {
+				for line := range strings.Lines(audit.String()) {
 					var entry struct {
 						IDs     []string `json:"sent_message_ids"`
 						Count   int      `json:"sent_message_count"`

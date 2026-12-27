@@ -186,6 +186,7 @@ func checkSent(ctx context.Context, client *http.Client, subject string, recipie
 	// Always repeat the searches. A reviewed ID covers that immutable Gmail
 	// message only. Any newly returned candidate must be checked independently.
 	reviewed := make(map[string]bool)
+
 	if approval != nil {
 		for _, id := range approval.MessageIDs {
 			reviewed[id] = true
@@ -208,6 +209,7 @@ func checkSent(ctx context.Context, client *http.Client, subject string, recipie
 		if requireBudget(ctx, 2) != nil {
 			report.unread = append(report.unread, id)
 			report.add(id, id+" (unread: metadata budget)")
+
 			continue
 		}
 
