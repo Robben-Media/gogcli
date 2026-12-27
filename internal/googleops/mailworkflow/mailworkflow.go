@@ -10,8 +10,10 @@ import (
 	"encoding/hex"
 	"fmt"
 	"mime"
+	"net/http"
 	"net/mail"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -78,9 +80,23 @@ type DraftInput struct {
 	ExpectedContentDigest string `json:"expected_content_digest,omitempty" jsonschema:"Optional stale-preview guard; checked before the write, never proof of approval or prepare"`
 }
 
+type SentApproval struct {
+	ApprovalRef string   `json:"approval_ref" jsonschema:"Short approval reference (1-128 bytes), for example D-0123"`
+	MessageIDs  []string `json:"message_ids" jsonschema:"Gmail message IDs of the Sent matches covered by this approval"`
+}
+
+func (a *SentApproval) receipt(covered []string) *SentApproval {
+	if len(covered) == 0 {
+		return nil
+	}
+
+	return &SentApproval{ApprovalRef: a.ApprovalRef, MessageIDs: covered}
+}
+
 type SendInput struct {
 	EmailRequest
-	ExpectedContentDigest string `json:"expected_content_digest,omitempty" jsonschema:"Optional stale-preview guard; checked before the write, never proof of approval or prepare"`
+	SentApproval          *SentApproval `json:"sent_approval,omitempty" jsonschema:"Name every approved Sent match and its approval reference. The check runs again. This assertion is never proof of human approval."`
+	ExpectedContentDigest string        `json:"expected_content_digest,omitempty" jsonschema:"Optional stale-preview guard; checked before the write, never proof of approval or prepare"`
 }
 
 type SenderSummary struct {
@@ -117,9 +133,10 @@ type DraftData struct {
 }
 
 type SentData struct {
-	MessageID string        `json:"message_id"`
-	ThreadID  string        `json:"thread_id,omitempty"`
-	Prepared  PreparedEmail `json:"prepared"`
+	SentApproval *SentApproval `json:"sent_approval,omitempty"`
+	MessageID    string        `json:"message_id"`
+	ThreadID     string        `json:"thread_id,omitempty"`
+	Prepared     PreparedEmail `json:"prepared"`
 }
 
 // Operations returns the approved bounded mail workflows.
@@ -144,6 +161,7 @@ func Operations(provider mcpcontract.ClientProvider) []mcpcontract.Operation {
 }
 
 type resolvedEmail struct {
+	source   replySource
 	reply    *mailcompose.ReplySummary
 	result   mailcompose.Result
 	prepared PreparedEmail
@@ -209,7 +227,20 @@ func send(ctx context.Context, provider mcpcontract.ClientProvider, id mcpcontra
 		return mcpcontract.Result[SentData]{}, err
 	}
 
-	api, err := service(ctx, provider, id, "mail_compose_send")
+	client, err := mailClient(ctx, provider, id, "mail_compose_send")
+	if err != nil {
+		return mcpcontract.Result[SentData]{}, err
+	}
+
+	p := resolved.prepared
+
+	covered, err := checkSent(ctx, client, p.Subject, slices.Concat(p.To, p.Cc, p.Bcc),
+		func() (replySource, error) { return resolved.source, nil }, in.SentApproval)
+	if err != nil {
+		return mcpcontract.Result[SentData]{}, err
+	}
+
+	api, err := gmailService(ctx, client)
 	if err != nil {
 		return mcpcontract.Result[SentData]{}, err
 	}
@@ -227,9 +258,10 @@ func send(ctx context.Context, provider mcpcontract.ClientProvider, id mcpcontra
 	}
 
 	return mcpcontract.NewResult(id, SentData{
-		MessageID: sent.Id,
-		ThreadID:  sent.ThreadId,
-		Prepared:  resolved.prepared,
+		SentApproval: in.SentApproval.receipt(covered),
+		MessageID:    sent.Id,
+		ThreadID:     sent.ThreadId,
+		Prepared:     resolved.prepared,
 	}), nil
 }
 
@@ -261,8 +293,10 @@ func resolvePreflight(
 	}
 
 	var reply *mailcompose.ReplySummary
+
+	var source replySource
 	if in.Reply != nil {
-		reply, err = resolveReply(ctx, api, in.Reply, in.Subject)
+		reply, source, err = resolveReply(ctx, api, in.Reply, in.Subject)
 		if err != nil {
 			return resolvedEmail{}, err
 		}
@@ -285,6 +319,7 @@ func resolvePreflight(
 	}
 
 	resolved := resolvedEmail{
+		source:   source,
 		reply:    reply,
 		result:   result,
 		prepared: newPrepared(alias, signature, reply, result, in.Attachments, plain, htmlText, styles),
@@ -313,7 +348,7 @@ func requiredCalls(operation string, hasReply bool) int64 {
 	return 2
 }
 
-func service(ctx context.Context, provider mcpcontract.ClientProvider, id mcpcontract.Identity, operation string) (*gmailapi.Service, error) {
+func mailClient(ctx context.Context, provider mcpcontract.ClientProvider, id mcpcontract.Identity, operation string) (*http.Client, error) {
 	if provider == nil {
 		return nil, invalid("client provider is required")
 	}
@@ -332,6 +367,19 @@ func service(ctx context.Context, provider mcpcontract.ClientProvider, id mcpcon
 		return nil, invalid("client provider returned no HTTP client")
 	}
 
+	return client, nil
+}
+
+func service(ctx context.Context, provider mcpcontract.ClientProvider, id mcpcontract.Identity, operation string) (*gmailapi.Service, error) {
+	client, err := mailClient(ctx, provider, id, operation)
+	if err != nil {
+		return nil, err
+	}
+
+	return gmailService(ctx, client)
+}
+
+func gmailService(ctx context.Context, client *http.Client) (*gmailapi.Service, error) {
 	api, err := gmailapi.NewService(ctx, option.WithHTTPClient(client))
 	if err != nil {
 		return nil, native.NativePublicError(err)
@@ -440,34 +488,34 @@ func attachments(in []Attachment) []mailcompose.Attachment {
 	return out
 }
 
-func resolveReply(ctx context.Context, api *gmailapi.Service, reply *ReplyContext, outboundSubject string) (*mailcompose.ReplySummary, error) {
+func resolveReply(ctx context.Context, api *gmailapi.Service, reply *ReplyContext, outboundSubject string) (*mailcompose.ReplySummary, replySource, error) {
 	source, err := api.Users.Messages.Get("me", strings.TrimSpace(reply.SourceMessageID)).
 		Format("metadata").
 		MetadataHeaders("Message-ID", "References", "Subject").
-		Fields("id,threadId,payload(headers)").
+		Fields("id,threadId,internalDate,payload(headers)").
 		Context(ctx).
 		Do()
 	if err != nil {
-		return nil, native.NativePublicError(err)
+		return nil, replySource{}, native.NativePublicError(err)
 	}
 
 	if source == nil || source.Id != reply.SourceMessageID || source.ThreadId != reply.ThreadID {
-		return nil, invalid("reply source message or thread does not match")
+		return nil, replySource{}, invalid("reply source message or thread does not match")
 	}
 
 	expected := strings.TrimSpace(reply.ExpectedSubject)
 	if decodeHeader(header(source, "Subject")) != expected || strings.TrimSpace(outboundSubject) != expected {
-		return nil, invalid("reply subject must match the source and outbound message")
+		return nil, replySource{}, invalid("reply subject must match the source and outbound message")
 	}
 
 	sourceID := strings.TrimSpace(header(source, "Message-ID"))
 	if !messageIDPattern.MatchString(sourceID) {
-		return nil, invalid("reply source has no valid RFC 5322 Message-ID")
+		return nil, replySource{}, invalid("reply source has no valid RFC 5322 Message-ID")
 	}
 
 	references, err := parseReferences(header(source, "References"))
 	if err != nil {
-		return nil, err
+		return nil, replySource{}, err
 	}
 
 	hasSource := false
@@ -487,7 +535,7 @@ func resolveReply(ctx context.Context, api *gmailapi.Service, reply *ReplyContex
 		InReplyTo:  sourceID,
 		References: references,
 		ThreadID:   source.ThreadId,
-	}, nil
+	}, replySource{threadID: source.ThreadId, received: source.InternalDate}, nil
 }
 
 func parseReferences(value string) ([]string, error) {

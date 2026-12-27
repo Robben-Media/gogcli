@@ -104,9 +104,12 @@ const (
 
 // Error contains only safe public details; upstream bodies and tokens do not belong here.
 type Error struct {
-	Category  ErrorCategory `json:"category"`
-	Message   string        `json:"message"`
-	Retryable bool          `json:"retryable"`
+	// SentMatchIDs is present only for a complete pre-write Sent refusal.
+	// Clients must never extract IDs from the untrusted subject text.
+	SentMatchIDs []string      `json:"sent_match_ids,omitempty"`
+	Category     ErrorCategory `json:"category"`
+	Message      string        `json:"message"`
+	Retryable    bool          `json:"retryable"`
 }
 
 func (e *Error) Error() string     { return string(e.Category) + ": " + e.Message }
