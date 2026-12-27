@@ -224,7 +224,7 @@ func TestRegularContactSearch(t *testing.T) {
 	// A wide search is too large. Both narrow searches find one overlapping
 	// candidate in the time margin, with different punctuation in its subject.
 	f.transport.listResponse = func(q string) string {
-		if strings.Contains(q, `to:"bob@example.com"`) && (strings.Contains(q, `subject:"Plan OR from someone"`) || strings.Contains(q, "after:")) {
+		if strings.Contains(q, `to:"bob@example.com"`) && (strings.Contains(q, `subject:("Plan" "OR")`) || strings.Contains(q, "after:")) {
 			return f.transport.sentList
 		}
 
@@ -238,7 +238,7 @@ func TestRegularContactSearch(t *testing.T) {
 	var byTopic, byTime bool
 
 	for _, q := range f.transport.searches {
-		if strings.Contains(q, `subject:"Plan OR from someone"`) {
+		if strings.Contains(q, `subject:("Plan" "OR")`) {
 			byTopic = true
 			continue
 		}
@@ -299,10 +299,68 @@ func TestSubjectlessSentMail(t *testing.T) {
 	}
 }
 
-func TestNoSearchableSubjectChecksOnlyRecentMail(t *testing.T) {
-	f := sentFixture(t, 49*time.Hour, "To", "bob@example.com", "Re: !!!")
+func TestAnyAgeSubjectSearch(t *testing.T) {
+	const recipients = `{to:"bob@example.com" cc:"bob@example.com" bcc:"bob@example.com"}`
+
+	for _, tc := range []struct{ subject, filter string }{
+		{"Today's project notes", ` subject:("project" "notes")`},
+		{"Project $9a update", ` subject:("Project" "update")`},
+		{"Plan & budget - review", ` subject:("Plan" "budget" "review")`},
+		{"[a:9] (Café) recap!", ` subject:("Café" "recap")`},
+		{"2026", ""},
+		{"2026-12", ""},
+		{"Q4", ""},
+		{"!!!", ""},
+		{"📅", ""},
+	} {
+		t.Run(tc.subject, func(t *testing.T) {
+			f := sentFixture(t, 72*time.Hour, "To", "bob@example.com", tc.subject)
+			in := validRequest()
+			in.Subject = tc.subject
+			// A phrase search misses these messages. Only the exact expected
+			// any-age query returns the old duplicate.
+			f.transport.listResponse = func(q string) string {
+				if q == recipients+tc.filter {
+					return f.transport.sentList
+				}
+
+				return `{"resultSizeEstimate":0}`
+			}
+			_, err := send(testContext(t, 5), f, identity(), SendInput{EmailRequest: in})
+			requireSafeError(t, err, mcpcontract.PreconditionFailed)
+
+			if len(f.transport.writeBody) != 0 || !strings.Contains(err.Error(), "same subject") || !strings.Contains(err.Error(), "m1 ") {
+				t.Fatalf("missed old duplicate: queries=%v err=%v", f.transport.searches, err)
+			}
+		})
+	}
+}
+
+func TestRecipientOnlySubjectSearchBudget(t *testing.T) {
+	for _, page := range []string{`{"messages":[{"id":"m1"}],"nextPageToken":"more"}`, `{"messages":[{"id":"m1"},{"id":"m2"}]}`} {
+		f := sentFixture(t, 72*time.Hour, "To", "bob@example.com", "!!!")
+		f.transport.listResponse = func(q string) string {
+			if strings.Contains(q, "after:") {
+				return `{"resultSizeEstimate":0}`
+			}
+
+			return page
+		}
+		in := validRequest()
+		in.Subject = "!!!"
+		_, err := send(testContext(t, 5), f, identity(), SendInput{EmailRequest: in})
+		requireSafeError(t, err, mcpcontract.BudgetExhausted)
+
+		if len(f.transport.writeBody) != 0 || !strings.Contains(err.Error(), "normal word") {
+			t.Fatalf("expected subject guidance: %v", err)
+		}
+	}
+}
+
+func TestEmptyTopicChecksOnlyRecentMail(t *testing.T) {
+	f := sentFixture(t, 72*time.Hour, "To", "bob@example.com", "Re:")
 	in := validRequest()
-	in.Subject = "!!!"
+	in.Subject = "Re: Fwd: Fw:"
 
 	_, err := send(testContext(t, 4), f, identity(), SendInput{EmailRequest: in})
 	if err != nil || len(f.transport.requests) != 1 || len(f.transport.searches) != 1 || !strings.Contains(f.transport.searches[0], "after:") {

@@ -31,6 +31,7 @@ const (
 
 var (
 	subjectPrefix = regexp.MustCompile(`(?i)^(?:(?:re|fw|fwd)\s*:\s*)+`)
+	lettersOnly   = regexp.MustCompile(`^\p{L}+$`)
 	sentID        = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,256}$`)
 )
 
@@ -42,28 +43,48 @@ func checkFailed() error {
 	return &mcpcontract.Error{Category: mcpcontract.PreconditionFailed, Message: "Sent check failed or incomplete. Nothing sent. Safe to retry the check before sending."}
 }
 
-func sentBudgetExceeded() error {
+func sentBudgetExceeded() *mcpcontract.Error {
 	return &mcpcontract.Error{Category: mcpcontract.BudgetExhausted, Message: "Sent search exceeds the read budget. Nothing sent. Safe to retry with enough budget."}
 }
 
-// Only words go inside Gmail's quoted phrase. Compare the original decoded
-// subjects locally so that losing punctuation cannot turn a hit into a match.
-func searchableTopic(subject string) string {
-	return strings.Join(strings.FieldsFunc(topic(subject), func(r rune) bool {
-		return !unicode.IsLetter(r) && !unicode.IsNumber(r) && !unicode.IsMark(r)
-	}), " ")
+// Gmail can miss a whole phrase when the original subject has punctuation.
+// Search for individual words and compare the full decoded subject locally.
+func subjectFilter(normalized string) string {
+	var words []string
+
+	for _, word := range strings.Fields(normalized) {
+		word = strings.TrimFunc(word, unicode.IsPunct)
+		if lettersOnly.MatchString(word) {
+			words = append(words, `"`+word+`"`)
+		}
+	}
+
+	if len(words) == 0 {
+		return ""
+	}
+
+	return "subject:(" + strings.Join(words, " ") + ")"
 }
 
-func sentCandidates(ctx context.Context, client *http.Client, recipients, phrase string, cutoff time.Time) ([]string, error) {
+func sentCandidates(ctx context.Context, client *http.Client, recipients, normalized string, cutoff time.Time) ([]string, error) {
 	// Gmail's after: is exclusive and expressed in whole seconds. Overlap
 	// the cutoff and apply the exact test to each message's internalDate.
 	queries := []string{recipients + " after:" + strconv.FormatInt(cutoff.Add(-time.Hour).Unix(), 10)}
-	if phrase != "" {
-		queries = append(queries, recipients+` subject:"`+phrase+`"`)
+	budgetErr := sentBudgetExceeded()
+
+	if normalized != "" {
+		query := recipients
+		if filter := subjectFilter(normalized); filter != "" {
+			query += " " + filter
+		} else {
+			budgetErr.Message += " A normal word made of letters in the subject lets Gmail narrow the search."
+		}
+
+		queries = append(queries, query)
 	}
 
 	if requireBudget(ctx, int64(len(queries))+1) != nil {
-		return nil, sentBudgetExceeded()
+		return nil, budgetErr
 	}
 	seen := make(map[string]bool)
 	var ids []string
@@ -81,7 +102,7 @@ func sentCandidates(ctx context.Context, client *http.Client, recipients, phrase
 		}
 
 		if page.NextPageToken != "" || len(page.Messages) > 256 {
-			return nil, sentBudgetExceeded()
+			return nil, budgetErr
 		}
 
 		if page.Messages == nil && (page.ResultSizeEstimate == nil || *page.ResultSizeEstimate != 0) {
@@ -101,7 +122,7 @@ func sentCandidates(ctx context.Context, client *http.Client, recipients, phrase
 	}
 	// Reserve the final write as well as a metadata read per unique ID.
 	if requireBudget(ctx, int64(len(ids))+1) != nil {
-		return nil, sentBudgetExceeded()
+		return nil, budgetErr
 	}
 
 	return ids, nil
@@ -165,15 +186,11 @@ func checkSent(ctx context.Context, client *http.Client, subject string, recipie
 			terms = append(terms, field+`:"`+email+`"`)
 		}
 	}
-	phrase := searchableTopic(subject)
+	normalized := topic(subject)
 
-	ids, err := sentCandidates(ctx, client, "{"+strings.Join(terms, " ")+"}", phrase, cutoff)
+	ids, err := sentCandidates(ctx, client, "{"+strings.Join(terms, " ")+"}", normalized, cutoff)
 	if err != nil {
 		return nil, err
-	}
-
-	if phrase == "" {
-		subject = ""
 	}
 
 	var matches, uncovered, covered []string
@@ -189,7 +206,7 @@ func checkSent(ctx context.Context, client *http.Client, subject string, recipie
 			return nil, checkFailed()
 		}
 
-		match, err := sentMatch(&msg, wanted, subject, cutoff, source)
+		match, err := sentMatch(&msg, wanted, normalized, cutoff, source)
 		if err != nil {
 			return nil, err
 		}
@@ -237,7 +254,7 @@ func readMetadata(ctx context.Context, client *http.Client, endpoint string, dst
 	return err == nil && len(data) <= maxBytes && utf8.Valid(data) && json.Unmarshal(data, dst) == nil
 }
 
-func sentMatch(msg *gmailapi.Message, wanted map[string]bool, subject string, cutoff time.Time, source replySource) (string, error) {
+func sentMatch(msg *gmailapi.Message, wanted map[string]bool, normalized string, cutoff time.Time, source replySource) (string, error) {
 	if msg.InternalDate <= 0 || msg.Payload == nil {
 		return "", checkFailed()
 	}
@@ -283,7 +300,7 @@ func sentMatch(msg *gmailapi.Message, wanted map[string]bool, subject string, cu
 	var rules []string
 
 	earlierReply := source.threadID != "" && msg.ThreadId == source.threadID && msg.InternalDate < source.received
-	if !earlierReply && subject != "" && strings.EqualFold(topic(prior), topic(subject)) {
+	if !earlierReply && normalized != "" && strings.EqualFold(topic(prior), normalized) {
 		rules = append(rules, "same subject")
 	}
 
