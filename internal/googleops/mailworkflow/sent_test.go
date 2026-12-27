@@ -215,6 +215,23 @@ func TestSentReportLimitsDetails(t *testing.T) {
 	if len(f.transport.writeBody) > 0 || strings.Count(err.Error(), "same subject, within 48h") != 10 || !strings.Contains(err.Error(), "1 more") || strings.Contains(err.Error(), "m11 ") {
 		t.Fatal(err)
 	}
+
+	data, marshalErr := json.Marshal(err)
+	if marshalErr != nil {
+		t.Fatal(marshalErr)
+	}
+
+	var refusal struct {
+		IDs []string `json:"sent_match_ids"`
+	}
+	if decodeErr := json.Unmarshal(data, &refusal); decodeErr != nil {
+		t.Fatal(decodeErr)
+	}
+
+	want := []string{"m1", "m2", "m3", "m4", "m5", "m6", "m7", "m8", "m9", "m10", "m11"}
+	if !slices.Equal(refusal.IDs, want) {
+		t.Fatalf("sent_match_ids=%v, want %v", refusal.IDs, want)
+	}
 }
 
 func TestRegularContactSearch(t *testing.T) {
