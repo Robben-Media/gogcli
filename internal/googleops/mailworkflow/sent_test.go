@@ -162,7 +162,13 @@ func TestIncompleteSentReadNeverWrites(t *testing.T) {
 			_, err := send(testContext(t, tc.calls), f, identity(), SendInput{EmailRequest: validRequest()})
 			requireSafeError(t, err, mcpcontract.PreconditionFailed)
 
-			if len(f.transport.writeBody) > 0 || !strings.Contains(err.Error(), "Sent check failed") || !strings.Contains(err.Error(), "Safe to retry") {
+			want := "Safe to retry"
+
+			if tc.name == "absent headers" {
+				want = "Review these IDs in Sent, then name them in sent_approval."
+			}
+
+			if len(f.transport.writeBody) > 0 || !strings.Contains(err.Error(), "Sent check failed") || !strings.Contains(err.Error(), want) {
 				t.Fatalf("paths %v, error %v", f.transport.paths, err)
 			}
 		})

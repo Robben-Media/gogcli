@@ -196,7 +196,7 @@ func checkSent(ctx context.Context, client *http.Client, subject string, recipie
 	var report sentReport
 	fields := url.Values{
 		"format": {"metadata"}, "metadataHeaders": {"To", "Cc", "Bcc", "Subject"},
-		"fields": {"id,threadId,internalDate,payload/headers"},
+		"fields": {"id,internalDate,payload/headers"},
 	}
 
 	for _, id := range ids {
@@ -253,7 +253,7 @@ func (r *sentReport) refusal() error {
 
 	message := "Nothing sent. Review these Sent candidates before using sent_approval: " + strings.Join(r.details, "; ")
 	if len(r.unread)+len(r.unreadable) > 0 {
-		message += fmt.Sprintf(". Sent check failed for %d unread and %d unreadable candidates. Safe to retry the check.", len(r.unread), len(r.unreadable))
+		message += fmt.Sprintf(". Sent check failed for %d unread and %d unreadable candidates. Review these IDs in Sent, then name them in sent_approval.", len(r.unread), len(r.unreadable))
 	}
 
 	return &mcpcontract.Error{

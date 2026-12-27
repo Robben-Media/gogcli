@@ -174,6 +174,8 @@ func TestSentReviewReply(t *testing.T) {
 		incoming = `{"id":"source-message","threadId":"thread-1","internalDate":"200","labelIds":["INBOX"],"payload":{"headers":[{"name":"From","value":"Bob <bob@example.com>"},{"name":"Cc","value":"carol@example.com"},{"name":"Message-ID","value":"<original@mail.example>"}]}}`
 		draft    = `{"id":"unsent","threadId":"thread-1","internalDate":"400","labelIds":["DRAFT"]}`
 		answer   = `{"id":"answer","threadId":"thread-1","internalDate":"300","labelIds":["SENT"],"payload":{"headers":[{"name":"From","value":"alice@example.com"}]}}`
+		coworker = `{"id":"coworker","threadId":"thread-1","internalDate":"300","labelIds":["INBOX"],"payload":{"headers":[{"name":"From","value":"someone@robbenmedia.com"},{"name":"To","value":"bob@example.com"}]}}`
+		tied     = `{"id":"other","threadId":"thread-1","internalDate":"200","labelIds":["INBOX"],"payload":{"headers":[{"name":"From","value":"bob@example.com"}]}}`
 	)
 	for _, mode := range []string{"compose", "draft"} {
 		for _, tc := range []struct {
@@ -184,6 +186,8 @@ func TestSentReviewReply(t *testing.T) {
 			{"copied participant", draft + "," + incoming, "carol@example.com", true},
 			{"new recipient", incoming, "dave@example.com", false},
 			{"already answered", answer + "," + incoming, "bob@example.com", false},
+			{"colleague answered", coworker + "," + incoming, "bob@example.com", false},
+			{"same timestamp", incoming + "," + tied, "bob@example.com", false},
 			{"incomplete", incoming + ",null", "bob@example.com", false},
 			{"unreadable", "", "bob@example.com", false},
 			{"missing source", strings.ReplaceAll(incoming, "source-message", "different"), "bob@example.com", false},
@@ -261,6 +265,10 @@ func TestSentReviewCandidates(t *testing.T) {
 			}
 			_, err := send(testContext(t, 32), f, identity(), SendInput{EmailRequest: validRequest()})
 			requireSafeError(t, err, mcpcontract.PreconditionFailed)
+
+			if !strings.Contains(err.Error(), "Review these IDs in Sent, then name them in sent_approval.") {
+				t.Fatalf("missing review instructions: %v", err)
+			}
 
 			data, _ := json.Marshal(err)
 

@@ -52,12 +52,11 @@ func replyParticipants(ctx context.Context, client *http.Client, source replySou
 	}
 	endpoint := "https://gmail.googleapis.com/gmail/v1/users/me/threads/" + url.PathEscape(source.threadID)
 	var thread struct {
-		ID            string
-		Messages      []*gmailapi.Message
-		NextPageToken string
+		ID       string
+		Messages []*gmailapi.Message
 	}
 
-	if !readMetadata(ctx, client, endpoint+"?"+query.Encode(), &thread) || thread.ID != source.threadID || thread.NextPageToken != "" {
+	if !readMetadata(ctx, client, endpoint+"?"+query.Encode(), &thread) || thread.ID != source.threadID {
 		return nil
 	}
 
