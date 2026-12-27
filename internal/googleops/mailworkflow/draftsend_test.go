@@ -623,7 +623,7 @@ func TestStoredDraftChecksRealEnvelopeBeforeSending(t *testing.T) {
 			}
 			args := map[string]any{
 				"account_id": "account-1", "draft_id": "draft-1", "approval_id": "approval-1", "expected_content_digest": digest,
-				"sent_approval": map[string]any{"message_ids": []string{"m1"}, "approval_ref": "D-0123"},
+				"sent_approval": map[string]any{"message_ids": []string{"m1"}, "approval_ref": "D-0123", "reason": "different request"},
 			}
 
 			addMatches(&fixture{transport: &m.sentReads}, 2)
@@ -633,7 +633,7 @@ func TestStoredDraftChecksRealEnvelopeBeforeSending(t *testing.T) {
 			if len(m.sent) != 0 || !strings.Contains(err.Error(), "m2") {
 				t.Fatalf("unnamed match %v: %v", m.sent, err)
 			}
-			args["sent_approval"] = map[string]any{"message_ids": []string{"m1", "m2"}, "approval_ref": "D-0123"}
+			args["sent_approval"] = map[string]any{"message_ids": []string{"m1", "m2"}, "approval_ref": "D-0123", "reason": "different request"}
 			out, err := runDraftOperation(t, m, "mail_draft_send", args)
 
 			receipt, _ := json.Marshal(out)
@@ -658,7 +658,7 @@ func TestStoredReplyChecksSourceInDraftThread(t *testing.T) {
 			m.sentReads = *sentFixture(t, 96*time.Hour, "Cc", "dave@example.com", "Café plan").transport
 			const path = "/gmail/v1/users/me/messages/m1"
 			m.sentReads.sentMetadata[path] = strings.Replace(m.sentReads.sentMetadata[path], `"id":"m1"`, `"id":"m1","threadId":"thread-1"`, 1)
-			m.thread = fmt.Sprintf(`{"id":"thread-1","messages":[{"threadId":"thread-1","internalDate":"%d","payload":{"headers":[{"name":"Message-ID","value":%q}]}}]}`, now().Add(-72*time.Hour).UnixMilli(), tc.source)
+			m.thread = fmt.Sprintf(`{"id":"thread-1","messages":[{"id":"inbound","threadId":"thread-1","internalDate":"%d","payload":{"headers":[{"name":"From","value":"dave@example.com"},{"name":"Message-ID","value":%q}]}}]}`, now().Add(-72*time.Hour).UnixMilli(), tc.source)
 
 			_, err := runDraftOperation(t, m, "mail_draft_send", sendDraftArgs(reviewDraft(t, m).ContentDigest))
 			if tc.pass {

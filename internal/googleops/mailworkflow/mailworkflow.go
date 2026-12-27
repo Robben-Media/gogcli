@@ -9,6 +9,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
+	"log/slog"
 	"mime"
 	"net/http"
 	"net/mail"
@@ -81,21 +82,24 @@ type DraftInput struct {
 }
 
 type SentApproval struct {
-	ApprovalRef string   `json:"approval_ref" jsonschema:"Short approval reference (1-128 bytes), for example D-0123"`
-	MessageIDs  []string `json:"message_ids" jsonschema:"Gmail message IDs of the Sent matches covered by this approval"`
+	MessageIDs  []string `json:"message_ids" jsonschema:"Required Gmail message IDs from the Sent review"`
+	Reason      string   `json:"reason" jsonschema:"Required one-line explanation of why this is a different email (1-256 bytes)"`
+	ApprovalRef *string  `json:"approval_ref,omitempty" jsonschema:"Optional reference for the email (1-128 bytes on one line)"`
 }
 
-func (a *SentApproval) receipt(covered []string) *SentApproval {
-	if len(covered) == 0 {
-		return nil
+// Only validated, bounded IDs and a presence flag belong in the audit log.
+// Neither free-text field is safe to log, even on a pre-write refusal.
+func (a *SentApproval) audit() slog.Attr {
+	if a == nil || validateSentApproval(a) != nil {
+		return slog.Attr{}
 	}
 
-	return &SentApproval{ApprovalRef: a.ApprovalRef, MessageIDs: covered}
+	return slog.Group("", "sent_message_ids", a.MessageIDs, "sent_message_count", len(a.MessageIDs), "sent_reason_present", !blank(a.Reason))
 }
 
 type SendInput struct {
 	EmailRequest
-	SentApproval          *SentApproval `json:"sent_approval,omitempty" jsonschema:"Name every approved Sent match and its approval reference. The check runs again. This assertion is never proof of human approval."`
+	SentApproval          *SentApproval `json:"sent_approval,omitempty" jsonschema:"After reviewing Sent, name all matches and give a reason for this distinct email. The service searches again. Never send a duplicate."`
 	ExpectedContentDigest string        `json:"expected_content_digest,omitempty" jsonschema:"Optional stale-preview guard; checked before the write, never proof of approval or prepare"`
 }
 
@@ -222,6 +226,10 @@ func send(ctx context.Context, provider mcpcontract.ClientProvider, id mcpcontra
 		return mcpcontract.Result[SentData]{}, err
 	}
 
+	if in.SentApproval != nil {
+		mcpcontract.Audit(ctx, "mail compose send requested", in.SentApproval.audit())
+	}
+
 	resolved, err := resolvePreflight(ctx, provider, id, in.EmailRequest, in.ExpectedContentDigest, requiredCalls("mail_compose_send", in.Reply != nil))
 	if err != nil {
 		return mcpcontract.Result[SentData]{}, err
@@ -234,8 +242,8 @@ func send(ctx context.Context, provider mcpcontract.ClientProvider, id mcpcontra
 
 	p := resolved.prepared
 
-	covered, err := checkSent(ctx, client, p.Subject, slices.Concat(p.To, p.Cc, p.Bcc),
-		func() (replySource, error) { return resolved.source, nil }, in.SentApproval)
+	err = checkSent(ctx, client, p.Subject, slices.Concat(p.To, p.Cc, p.Bcc),
+		resolved.source, in.SentApproval)
 	if err != nil {
 		return mcpcontract.Result[SentData]{}, err
 	}
@@ -258,7 +266,7 @@ func send(ctx context.Context, provider mcpcontract.ClientProvider, id mcpcontra
 	}
 
 	return mcpcontract.NewResult(id, SentData{
-		SentApproval: in.SentApproval.receipt(covered),
+		SentApproval: in.SentApproval,
 		MessageID:    sent.Id,
 		ThreadID:     sent.ThreadId,
 		Prepared:     resolved.prepared,
@@ -535,7 +543,7 @@ func resolveReply(ctx context.Context, api *gmailapi.Service, reply *ReplyContex
 		InReplyTo:  sourceID,
 		References: references,
 		ThreadID:   source.ThreadId,
-	}, replySource{threadID: source.ThreadId, received: source.InternalDate}, nil
+	}, replySource{threadID: source.ThreadId, messageID: source.Id}, nil
 }
 
 func parseReferences(value string) ([]string, error) {

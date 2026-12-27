@@ -106,10 +106,12 @@ const (
 type Error struct {
 	// SentMatchIDs is present only for a complete pre-write Sent refusal.
 	// Clients must never extract IDs from the untrusted subject text.
-	SentMatchIDs []string      `json:"sent_match_ids,omitempty"`
-	Category     ErrorCategory `json:"category"`
-	Message      string        `json:"message"`
-	Retryable    bool          `json:"retryable"`
+	SentMatchIDs      []string      `json:"sent_match_ids,omitempty"`
+	SentUnreadIDs     []string      `json:"sent_unread_ids,omitempty"`
+	SentUnreadableIDs []string      `json:"sent_unreadable_ids,omitempty"`
+	Category          ErrorCategory `json:"category"`
+	Message           string        `json:"message"`
+	Retryable         bool          `json:"retryable"`
 }
 
 func (e *Error) Error() string     { return string(e.Category) + ": " + e.Message }
