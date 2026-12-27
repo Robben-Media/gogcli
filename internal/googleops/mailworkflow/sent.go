@@ -10,7 +10,6 @@ import (
 	"net/mail"
 	"net/url"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -120,19 +119,8 @@ func sentCandidates(ctx context.Context, client *http.Client, recipients, normal
 			}
 		}
 	}
-	// Reserve the final write as well as a metadata read per unique ID.
-	if requireBudget(ctx, int64(len(ids))+1) != nil {
-		return nil, budgetErr
-	}
 
 	return ids, nil
-}
-
-// Only a verified source can exempt older messages in its own thread.
-// A missing date or thread ID grants no exception.
-type replySource struct {
-	threadID string
-	received int64
 }
 
 // Recipients are parsed mailboxes, lowercased by checkSent. A subdomain
@@ -153,7 +141,7 @@ func internalRecipient(email string) bool {
 
 // checkSent takes parsed envelope recipients, independent of how the MIME was
 // produced. Use the selected account's non-replaying client for every request.
-func checkSent(ctx context.Context, client *http.Client, subject string, recipients []mailcompose.Address, reply func() (replySource, error), approval *SentApproval) ([]string, error) {
+func checkSent(ctx context.Context, client *http.Client, subject string, recipients []mailcompose.Address, source replySource, approval *SentApproval) error {
 	wanted := make(map[string]bool)
 
 	for _, addr := range recipients {
@@ -163,20 +151,22 @@ func checkSent(ctx context.Context, client *http.Client, subject string, recipie
 		}
 
 		if blank(email) || strings.ContainsAny(email, "\"\\\r\n") {
-			return nil, checkFailed()
+			return checkFailed()
 		}
 
 		wanted[email] = true
 	}
 
 	if len(wanted) == 0 {
-		return nil, nil
+		return nil
 	}
 
-	// An internal-only draft also needs no thread read for the Sent check.
-	source, err := reply()
-	if err != nil {
-		return nil, err
+	for _, participant := range replyParticipants(ctx, client, source) {
+		delete(wanted, participant)
+	}
+
+	if len(wanted) == 0 {
+		return nil
 	}
 	cutoff := now().Add(-48 * time.Hour)
 
@@ -190,44 +180,84 @@ func checkSent(ctx context.Context, client *http.Client, subject string, recipie
 
 	ids, err := sentCandidates(ctx, client, "{"+strings.Join(terms, " ")+"}", normalized, cutoff)
 	if err != nil {
-		return nil, err
+		return err
 	}
 
-	var matches, uncovered, covered []string
+	// Always repeat the searches. A reviewed ID covers that immutable Gmail
+	// message only. Any newly returned candidate must be checked independently.
+	reviewed := make(map[string]bool)
+	if approval != nil {
+		for _, id := range approval.MessageIDs {
+			reviewed[id] = true
+		}
+	}
+
+	var report sentReport
 	fields := url.Values{
 		"format": {"metadata"}, "metadataHeaders": {"To", "Cc", "Bcc", "Subject"},
 		"fields": {"id,threadId,internalDate,payload/headers"},
 	}
 
 	for _, id := range ids {
+		if reviewed[id] {
+			continue
+		}
+
+		// Reserve the final write. IDs are available only after every list
+		// completed, so even a large result can be reviewed in a second call.
+		if requireBudget(ctx, 2) != nil {
+			report.unread = append(report.unread, id)
+			report.add(id, id+" (unread: metadata budget)")
+			continue
+		}
+
 		var msg gmailapi.Message
-
 		if !readMetadata(ctx, client, messagesURL+"/"+id+"?"+fields.Encode(), &msg) || msg.Id != id {
-			return nil, checkFailed()
+			return checkFailed()
 		}
 
-		match, err := sentMatch(&msg, wanted, normalized, cutoff, source)
+		match, err := sentMatch(&msg, wanted, normalized, cutoff)
 		if err != nil {
-			return nil, err
-		}
-
-		if match != "" && approval != nil && slices.Contains(approval.MessageIDs, id) {
-			covered = append(covered, id)
+			report.unreadable = append(report.unreadable, id)
+			report.add(id, id+" (unreadable metadata)")
 		} else if match != "" {
-			uncovered = append(uncovered, id)
-			matches = append(matches, match)
+			report.add(id, match)
 		}
 	}
 
-	if len(matches) == 0 {
-		return covered, nil
+	return report.refusal()
+}
+
+type sentReport struct {
+	ids, unread, unreadable []string
+	details                 []string
+}
+
+func (r *sentReport) add(id, detail string) {
+	r.ids = append(r.ids, id)
+	if len(r.details) < maxReportedMatches {
+		r.details = append(r.details, detail)
+	}
+}
+
+func (r *sentReport) refusal() error {
+	if len(r.ids) == 0 {
+		return nil
 	}
 
-	if len(matches) > maxReportedMatches {
-		matches = append(matches[:maxReportedMatches], fmt.Sprintf("%d more matches omitted from the summary", len(matches)-maxReportedMatches))
+	if omitted := len(r.ids) - len(r.details); omitted > 0 {
+		r.details = append(r.details, fmt.Sprintf("%d more matches omitted from the summary", omitted))
 	}
 
-	return nil, &mcpcontract.Error{Category: mcpcontract.PreconditionFailed, SentMatchIDs: uncovered, Message: "Nothing sent. Review these uncovered Sent matches before using sent_approval: " + strings.Join(matches, "; ")}
+	message := "Nothing sent. Review these Sent candidates before using sent_approval: " + strings.Join(r.details, "; ")
+	if len(r.unread)+len(r.unreadable) > 0 {
+		message += fmt.Sprintf(". Sent check failed for %d unread and %d unreadable candidates. Safe to retry the check.", len(r.unread), len(r.unreadable))
+	}
+
+	return &mcpcontract.Error{
+		Category: mcpcontract.PreconditionFailed, Message: message,
+		SentMatchIDs: r.ids, SentUnreadIDs: r.unread, SentUnreadableIDs: r.unreadable,
+	}
 }
 
 // Decode a bounded, complete response. The generated list type cannot
@@ -254,7 +284,7 @@ func readMetadata(ctx context.Context, client *http.Client, endpoint string, dst
 	return err == nil && len(data) <= maxBytes && utf8.Valid(data) && json.Unmarshal(data, dst) == nil
 }
 
-func sentMatch(msg *gmailapi.Message, wanted map[string]bool, normalized string, cutoff time.Time, source replySource) (string, error) {
+func sentMatch(msg *gmailapi.Message, wanted map[string]bool, normalized string, cutoff time.Time) (string, error) {
 	if msg.InternalDate <= 0 || msg.Payload == nil {
 		return "", checkFailed()
 	}
@@ -303,8 +333,7 @@ func sentMatch(msg *gmailapi.Message, wanted map[string]bool, normalized string,
 
 	var rules []string
 
-	earlierReply := source.threadID != "" && msg.ThreadId == source.threadID && msg.InternalDate < source.received
-	if !earlierReply && normalized != "" && strings.EqualFold(topic(prior), normalized) {
+	if normalized != "" && strings.EqualFold(topic(prior), normalized) {
 		rules = append(rules, "same subject")
 	}
 

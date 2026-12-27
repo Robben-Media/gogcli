@@ -35,7 +35,7 @@ type DraftReviewInput struct {
 }
 
 type DraftSendInput struct {
-	SentApproval *SentApproval `json:"sent_approval,omitempty" jsonschema:"Name every approved Sent match and its approval reference. The check runs again. This assertion is never proof of human approval."`
+	SentApproval *SentApproval `json:"sent_approval,omitempty" jsonschema:"After reviewing Sent, name all matches and give a reason for this distinct email. The service searches again. Never send a duplicate."`
 	mcpcontract.Selection
 	DraftID               string `json:"draft_id"`
 	ApprovalID            string `json:"approval_id" jsonschema:"ID of the message or record in which a person approved this draft; required. 8 to 200 letters, digits or : . _ - without spaces. It is logged and returned for later comparison; the server cannot verify it"`
@@ -123,7 +123,7 @@ func reviewStoredDraft(ctx context.Context, provider mcpcontract.ClientProvider,
 
 func sendStoredDraft(ctx context.Context, provider mcpcontract.ClientProvider, id mcpcontract.Identity, in DraftSendInput) (mcpcontract.Result[DraftSentData], error) {
 	// Written before anything can go out, so a lost answer leaves a trace.
-	record := slog.Group("", "approval_id", in.ApprovalID, "draft_id", in.DraftID, "content_digest", strings.ToLower(in.ExpectedContentDigest))
+	record := slog.Group("", "approval_id", in.ApprovalID, "draft_id", in.DraftID, "content_digest", strings.ToLower(in.ExpectedContentDigest), in.SentApproval.audit())
 	mcpcontract.Audit(ctx, "mail draft send requested", record)
 
 	if err := requireBudget(ctx, 2); err != nil {
@@ -156,8 +156,8 @@ func sendStoredDraft(ctx context.Context, provider mcpcontract.ClientProvider, i
 
 	recipients := stored.content.addresses
 
-	covered, err := checkSent(ctx, client, stored.content.subject, slices.Concat(recipients["To"], recipients["Cc"], recipients["Bcc"]),
-		func() (replySource, error) { return draftReplySource(ctx, api, stored) }, in.SentApproval)
+	err = checkSent(ctx, client, stored.content.subject, slices.Concat(recipients["To"], recipients["Cc"], recipients["Bcc"]),
+		draftReplySource(stored), in.SentApproval)
 	if err != nil {
 		return mcpcontract.Result[DraftSentData]{}, err
 	}
@@ -186,60 +186,8 @@ func sendStoredDraft(ctx context.Context, provider mcpcontract.ClientProvider, i
 		ThreadID:      sent.ThreadId,
 		ContentDigest: stored.digest,
 		ApprovalID:    in.ApprovalID,
-		SentApproval:  in.SentApproval.receipt(covered),
+		SentApproval:  in.SentApproval,
 	}), nil
-}
-
-// The stored MIME uses an RFC Message-ID, not the Gmail ID used by compose.
-// Only a unique match in the actual draft thread grants the reply exception.
-func draftReplySource(ctx context.Context, api *gmailapi.Service, stored storedDraft) (replySource, error) {
-	threadID := stored.message.ThreadId
-	var parent string
-
-	for _, h := range stored.content.headers {
-		if strings.EqualFold(h.Name, "In-Reply-To") {
-			if parent != "" || !messageIDPattern.MatchString(h.Value) {
-				return replySource{}, nil
-			}
-			parent = h.Value
-		}
-	}
-
-	if parent == "" || blank(threadID) {
-		return replySource{}, nil
-	}
-
-	if requireBudget(ctx, 2) != nil {
-		return replySource{}, sentBudgetExceeded()
-	}
-
-	thread, err := api.Users.Threads.Get("me", threadID).Format("metadata").MetadataHeaders("Message-ID").
-		Fields("id,messages(threadId,internalDate,payload(headers))").Context(ctx).Do()
-	if err != nil || thread == nil || thread.Id != threadID || len(thread.Messages) == 0 {
-		return replySource{}, checkFailed()
-	}
-	var source replySource
-
-	for _, msg := range thread.Messages {
-		if msg == nil || msg.ThreadId != threadID || msg.Payload == nil {
-			return replySource{}, checkFailed()
-		}
-
-		for _, h := range msg.Payload.Headers {
-			if h == nil {
-				return replySource{}, checkFailed()
-			}
-
-			if strings.EqualFold(h.Name, "Message-ID") && strings.TrimSpace(h.Value) == parent {
-				if source.threadID != "" || msg.InternalDate <= 0 {
-					return replySource{}, checkFailed()
-				}
-				source = replySource{threadID: threadID, received: msg.InternalDate}
-			}
-		}
-	}
-
-	return source, nil
 }
 
 // notSent marks a failure that happened before Gmail was asked to send.

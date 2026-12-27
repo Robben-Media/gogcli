@@ -22,16 +22,26 @@ func validateDraft(in DraftInput) error {
 	return validateExpectedDigest(in.ExpectedContentDigest)
 }
 
-func validateSentApproval(a *SentApproval) error {
-	if a != nil {
-		if blank(a.ApprovalRef) || len(a.ApprovalRef) > 128 || strings.IndexFunc(a.ApprovalRef, unicode.IsControl) >= 0 || len(a.MessageIDs) == 0 || len(a.MessageIDs) > 256 {
-			return invalid("sent_approval requires a short approval_ref and 1-256 message_ids")
-		}
+func validReviewText(text string, limit int) bool {
+	return !blank(text) && len(text) <= limit && strings.IndexFunc(text, unicode.IsControl) < 0 && !strings.ContainsAny(text, "\u2028\u2029")
+}
 
-		for _, id := range a.MessageIDs {
-			if !sentID.MatchString(id) {
-				return invalid("invalid sent_approval message ID")
-			}
+func validateSentApproval(a *SentApproval) error {
+	if a == nil {
+		return nil
+	}
+
+	if !validReviewText(a.Reason, 256) || len(a.MessageIDs) == 0 || len(a.MessageIDs) > 512 {
+		return invalid("sent_approval requires a one-line reason (1-256 bytes) and 1-512 message_ids")
+	}
+
+	if a.ApprovalRef != nil && !validReviewText(*a.ApprovalRef, 128) {
+		return invalid("approval_ref must be a single line of 1-128 bytes when provided")
+	}
+
+	for _, id := range a.MessageIDs {
+		if !sentID.MatchString(id) {
+			return invalid("invalid sent_approval message ID")
 		}
 	}
 

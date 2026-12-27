@@ -84,7 +84,7 @@ func TestSentApprovalRechecksEveryMatch(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := sentFixture(t, time.Hour, "Bcc", "bob@example.com", "Project update")
 			addMatches(f, 2)
-			raw := fmt.Sprintf(`{"account_id":"account-1","to":["bob@example.com"],"subject":"Project update","content":{"format":"plain","plain":"Test"},"sent_approval":{"message_ids":%s,"approval_ref":%q}}`, tc.ids, tc.ref)
+			raw := fmt.Sprintf(`{"account_id":"account-1","to":["bob@example.com"],"subject":"Project update","content":{"format":"plain","plain":"Test"},"sent_approval":{"message_ids":%s,"reason":"different request","approval_ref":%q}}`, tc.ids, tc.ref)
 
 			call, err := Operations(f)[2].Decode([]byte(raw))
 			if tc.name == "missing reference" || tc.name == "no IDs" {
@@ -286,7 +286,7 @@ func TestSentEstimateIsNotPagination(t *testing.T) {
 }
 
 func TestSentBudgetSeparateFromReadFailure(t *testing.T) {
-	for _, page := range []string{`{"messages":[{"id":"m1"}],"nextPageToken":"more"}`, `{"messages":[{"id":"m1"},{"id":"m2"}]}`} {
+	for _, page := range []string{`{"messages":[{"id":"m1"}],"nextPageToken":"more"}`, `{"messages":[],"nextPageToken":"another"}`} {
 		f := sentFixture(t, 49*time.Hour, "To", "bob@example.com", "Different")
 		f.transport.sentList = page
 
@@ -356,7 +356,7 @@ func TestAnyAgeSubjectSearch(t *testing.T) {
 }
 
 func TestRecipientOnlySubjectSearchBudget(t *testing.T) {
-	for _, page := range []string{`{"messages":[{"id":"m1"}],"nextPageToken":"more"}`, `{"messages":[{"id":"m1"},{"id":"m2"}]}`} {
+	for _, page := range []string{`{"messages":[{"id":"m1"}],"nextPageToken":"more"}`, `{"messages":[],"nextPageToken":"another"}`} {
 		f := sentFixture(t, 72*time.Hour, "To", "bob@example.com", "!!!")
 		f.transport.listResponse = func(q string) string {
 			if strings.Contains(q, "after:") {
@@ -387,38 +387,6 @@ func TestEmptyTopicChecksOnlyRecentMail(t *testing.T) {
 	}
 }
 
-func TestReplyOnlyExemptsOlderSameThreadSubject(t *testing.T) {
-	for _, tc := range []struct {
-		name, thread   string
-		age, sourceAge time.Duration
-		rule           string
-	}{
-		{"prior conversation", "thread-1", 96 * time.Hour, 72 * time.Hour, ""},
-		{"different conversation", "thread-2", 96 * time.Hour, 72 * time.Hour, "same subject"},
-		{"already answered", "thread-1", 72 * time.Hour, 96 * time.Hour, "same subject"},
-		{"same millisecond", "thread-1", 72 * time.Hour, 72 * time.Hour, "same subject"},
-		{"recent still counts", "thread-1", 48 * time.Hour, time.Hour, "within 48h"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			f := sentFixture(t, tc.age, "To", "bob@example.com", "Re: Project update")
-			const path = "/gmail/v1/users/me/messages/"
-			f.transport.sentMetadata[path+"source-message"] = fmt.Sprintf(`{"id":"source-message","threadId":"thread-1","internalDate":"%d","payload":{"headers":[{"name":"Message-ID","value":"<in@example.org>"},{"name":"Subject","value":"Project update"}]}}`, now().Add(-tc.sourceAge).UnixMilli())
-			f.transport.sentMetadata[path+"m1"] = strings.Replace(f.transport.sentMetadata[path+"m1"], `"id":"m1"`, fmt.Sprintf(`"id":"m1","threadId":%q`, tc.thread), 1)
-			in := validRequest()
-			in.Reply = &ReplyContext{SourceMessageID: "source-message", ThreadID: "thread-1", ExpectedSubject: in.Subject}
-
-			_, err := send(testContext(t, 6), f, identity(), SendInput{EmailRequest: in})
-			if tc.rule == "" {
-				if err != nil || len(f.transport.requests) != 1 {
-					t.Fatalf("reply: %v", err)
-				}
-			} else if err == nil || !strings.Contains(err.Error(), tc.rule) || len(f.transport.writeBody) != 0 || tc.rule == "within 48h" && strings.Contains(err.Error(), "same subject") {
-				t.Fatalf("expected only %s: %v", tc.rule, err)
-			}
-		})
-	}
-}
-
 func TestNewHitInEitherSearchInvalidatesApproval(t *testing.T) {
 	for _, unapproved := range []string{"m1", "m2"} {
 		f := sentFixture(t, time.Hour, "Bcc", "bob@example.com", "Different")
@@ -437,7 +405,7 @@ func TestNewHitInEitherSearchInvalidatesApproval(t *testing.T) {
 			approved = "m2"
 		}
 
-		_, err := send(testContext(t, 6), f, identity(), SendInput{EmailRequest: validRequest(), SentApproval: &SentApproval{ApprovalRef: "D-0123", MessageIDs: []string{approved}}})
+		_, err := send(testContext(t, 6), f, identity(), SendInput{EmailRequest: validRequest(), SentApproval: &SentApproval{Reason: "different request", MessageIDs: []string{approved}}})
 		if err == nil || !strings.Contains(err.Error(), unapproved) || len(f.transport.writeBody) != 0 {
 			t.Errorf("missed %s: %v", unapproved, err)
 		}
